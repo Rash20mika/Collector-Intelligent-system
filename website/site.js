@@ -1,6 +1,9 @@
 const loginView = document.querySelector("#loginView");
 const dashboardView = document.querySelector("#dashboardView");
 const loginForm = document.querySelector("#loginForm");
+const registrationForm = document.querySelector("#registrationForm");
+const paRegistrationForm = document.querySelector("#paRegistrationForm");
+const publicRegistrationForm = document.querySelector("#publicRegistrationForm");
 const loginMessage = document.querySelector("#loginMessage");
 const loginSetupNote = document.querySelector("#loginSetupNote");
 const logoutButton = document.querySelector("#logoutButton");
@@ -13,12 +16,20 @@ const selectedDistrict = { value: "" };
 const chatHistory = [];
 let currentRole = "collector";
 let paSiteAvailable = false;
+let collectorRegistrationAvailable = false;
+let paRegistrationAvailable = false;
+let publicRegistrationAvailable = false;
+let currentCollectorProfile = null;
+let currentPublicProfile = null;
+let paRequestRefreshTimer = null;
+let assistantEvaluationRefreshTimer = null;
 let editingTaskId = null;
 let mediaRecorder = null;
 let recordedChunks = [];
 let mapFeatures = [];
+let mapProject = null;
+let mapDistrictData = new Map();
 let districtCounts = new Map();
-let districtCategoryCounts = new Map();
 
 const INCIDENT_CATEGORY_STYLES = [
   { categories: ["flood_rain"], label: "Flood / Waterlogging", color: "#2196F3" },
@@ -38,6 +49,50 @@ const INCIDENT_CATEGORY_STYLE_BY_ID = new Map(
     style.categories.map((category) => [category, style]),
   ),
 );
+const INCIDENT_CATEGORY_CHART_LABELS = new Map([
+  ["flood_rain", "Flood / waterlogging"],
+  ["fire", "Fire"],
+  ["road_accident", "Road accident"],
+  ["health", "Health / disease"],
+  ["landslide", "Landslide"],
+  ["water_supply", "Water supply / scarcity"],
+  ["infrastructure", "Infrastructure"],
+  ["crime_law", "Crime / law and order"],
+  ["protest", "Protest"],
+  ["agriculture", "Agriculture / crop damage"],
+  ["cyclone", "Cyclone / severe weather"],
+  ["other", "Other incidents"],
+]);
+const INCIDENT_CATEGORY_CHART_COLOR_OVERRIDES = {
+  water_supply: "#D6A300",
+  protest: "#AD1457",
+};
+const PUBLIC_ISSUE_CATEGORY_COLORS = {
+  education: "#5277a5",
+  roads: "#d18a3d",
+  water: "#2b9c9b",
+  drainage: "#7161a8",
+  health: "#bf5a55",
+  electricity: "#88713d",
+  other: "#8793a2",
+};
+const PUBLIC_ISSUE_CATEGORY_LABELS = {
+  education: "Education Department",
+  roads: "Roads Department",
+  water: "Water Department",
+  drainage: "Drainage Department",
+  health: "Health Department",
+  electricity: "Electricity Department",
+  other: "Other Department",
+};
+const PUBLIC_ISSUE_CATEGORY_RULES = [
+  ["drainage", /\b(drain|drainage|sewer|sewage|stormwater|wastewater)\b/i],
+  ["water", /\b(water|drinking water|pipeline|tap|tanker)\b/i],
+  ["roads", /\b(road|pothole|street|pavement|bridge|footpath|traffic)\b/i],
+  ["education", /\b(school|college|education|student|teacher|classroom)\b/i],
+  ["health", /\b(health|hospital|clinic|medical|disease|medicine)\b/i],
+  ["electricity", /\b(electricity|electric|power|transformer|streetlight|street light)\b/i],
+];
 
 function applyCategoryColor(element, category) {
   const style = INCIDENT_CATEGORY_STYLE_BY_ID.get(category) ||
@@ -68,9 +123,18 @@ async function api(path, options = {}) {
 }
 
 function showLogin() {
+  setWorkspaceSidebarOpen(false);
   loginView.hidden = false;
   dashboardView.hidden = true;
   logoutButton.hidden = true;
+  if (paRequestRefreshTimer !== null) {
+    window.clearInterval(paRequestRefreshTimer);
+    paRequestRefreshTimer = null;
+  }
+  document.querySelector("#signInPanel").hidden = false;
+  document.querySelector("#registrationPanel").hidden = true;
+  document.querySelector("#paRegistrationPanel").hidden = true;
+  document.querySelector("#publicRegistrationPanel").hidden = true;
 }
 
 function showDashboard() {
@@ -83,6 +147,20 @@ function showDashboard() {
   }).format(new Date());
 }
 
+function setWorkspaceSidebarOpen(isOpen, restoreFocus = false) {
+  const sidebar = document.querySelector("#siteSidebar");
+  const toggle = document.querySelector("#workspaceMenuButton");
+  sidebar.hidden = !isOpen;
+  document.querySelector("#sidebarBackdrop").hidden = !isOpen;
+  toggle.setAttribute("aria-expanded", String(isOpen));
+  toggle.setAttribute("aria-label", isOpen ? "Close workspace menu" : "Open workspace menu");
+  if (isOpen) {
+    document.querySelector("#collectorSiteButton").focus();
+  } else if (restoreFocus && !toggle.hidden) {
+    toggle.focus();
+  }
+}
+
 async function showSite(site) {
   const canOpenPaSite = currentRole === "pa";
   if (site === "pa" && !canOpenPaSite) {
@@ -90,34 +168,115 @@ async function showSite(site) {
       document.querySelector("#sidebarAccessNote"),
       paSiteAvailable
         ? "Sign out and use the PA account to open the PA site."
-        : "Configure PA_USERNAME and PA_PASSWORD in .env to enable the PA site.",
+        : "Configure DATABASE_URL in .env to enable PA account registration.",
     );
     return;
   }
+  setWorkspaceSidebarOpen(false, true);
   const paSelected = site === "pa";
   document.querySelector("#collectorWorkspace").hidden = paSelected;
+  document.querySelector("#publicWorkspace").hidden = true;
+  document.querySelector("#collectorMinutesPage").hidden = true;
+  document.querySelector("#collectorPublicIssuesPage").hidden = true;
   document.querySelector("#paWorkspace").hidden = !paSelected;
+  document.querySelector("#paHome").hidden = false;
+  document.querySelector("#paMeetingUploadPage").hidden = true;
   document.querySelector("#collectorSiteButton").classList.toggle("is-active", !paSelected);
   document.querySelector("#paSiteButton").classList.toggle("is-active", paSelected);
   document.querySelector("#collectorSiteButton").setAttribute("aria-current", String(!paSelected));
   document.querySelector("#paSiteButton").setAttribute("aria-current", String(paSelected));
   setNotice(document.querySelector("#sidebarAccessNote"), "", false);
   const taskLoad = loadTasks();
-  if (!paSelected) await Promise.all([taskLoad, loadCollectorWorkspace()]);
+  if (!paSelected) {
+    const collectorLoads = [taskLoad, loadCollectorWorkspace()];
+    if (currentCollectorProfile) collectorLoads.push(loadPaRequests());
+    await Promise.all(collectorLoads);
+  }
   else await taskLoad;
 }
 
 function configureSiteNavigation(session) {
   currentRole = session.role || "collector";
+  currentCollectorProfile = session.collector_profile || null;
+  currentPublicProfile = session.public_profile || null;
+  renderDistrictIncidentKpis();
+  if (paRequestRefreshTimer !== null) {
+    window.clearInterval(paRequestRefreshTimer);
+    paRequestRefreshTimer = null;
+  }
   paSiteAvailable = Boolean(session.pa_site_available);
   const canOpenPaSite = currentRole === "pa";
-  document.querySelector("#signedInRole").textContent =
-    canOpenPaSite ? "Personal Assistant (PA)" : "Collector";
+  const isPublicUser = currentRole === "public";
+  document.querySelector(".portal-layout").classList.toggle("public-portal-layout", isPublicUser);
+  document.querySelector("#workspaceMenuButton").hidden = isPublicUser;
+  setWorkspaceSidebarOpen(false);
+  document.querySelector("#signedInRole").textContent = isPublicUser
+    ? "Public User"
+    : canOpenPaSite ? "Personal Assistant (PA)" : "Collector";
+  document.querySelector("#collectorSiteButton").hidden = isPublicUser;
+  document.querySelector("#paSiteButton").hidden = isPublicUser;
   document.querySelector("#paSiteButton").disabled = !canOpenPaSite;
   document.querySelector("#paSiteLock").hidden = canOpenPaSite;
   document.querySelector("#paSiteDescription").textContent = canOpenPaSite
-    ? "Manage the Collector's weekly tasks"
+    ? "Tasks and meeting records"
     : paSiteAvailable ? "Sign in with the PA account" : "PA account not configured";
+  const greeting = document.querySelector("#collectorGreeting");
+  if (currentRole === "collector") {
+    greeting.textContent = currentCollectorProfile
+      ? `Welcome, ${currentCollectorProfile.full_name} · Collector for ${currentCollectorProfile.city}`
+      : "District intelligence overview";
+    greeting.hidden = false;
+  } else {
+    greeting.textContent = "";
+    greeting.hidden = true;
+  }
+  if (isPublicUser && currentPublicProfile) {
+    document.querySelector("#publicHeading").textContent =
+      `Welcome, ${currentPublicProfile.full_name}`;
+    document.querySelector("#publicDistrictSummary").textContent =
+      `Your reports are routed to ${currentPublicProfile.district} district.`;
+    document.querySelector("#publicIssueArea").value = currentPublicProfile.area || "";
+  }
+  document.querySelector("#paApprovalCard").hidden =
+    currentRole !== "collector" || !currentCollectorProfile;
+  if (currentCollectorProfile) {
+    document.querySelector("#paApprovalDistrict").textContent =
+      `Pending requests for ${currentCollectorProfile.city}`;
+  }
+  if (currentRole === "collector" && currentCollectorProfile) {
+    paRequestRefreshTimer = window.setInterval(() => {
+      if (!dashboardView.hidden && !document.querySelector("#collectorWorkspace").hidden) {
+        loadPaRequests();
+      }
+    }, 30000);
+  }
+  const latestMeetingDate = new Intl.DateTimeFormat("en-CA", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    timeZone: "Asia/Kolkata",
+  }).format(new Date());
+  document.querySelector("#meetingUploadDate").max = latestMeetingDate;
+  document.querySelector("#meetingQueryDate").max = latestMeetingDate;
+}
+
+function configureRegistration(session) {
+  collectorRegistrationAvailable = Boolean(session.collector_registration_available);
+  paRegistrationAvailable = Boolean(session.pa_registration_available);
+  publicRegistrationAvailable = Boolean(session.public_registration_available);
+  for (const selector of ["#collectorCity", "#paCity", "#publicDistrict"]) {
+    const cityPicker = document.querySelector(selector);
+    cityPicker.replaceChildren(new Option("Choose a Tamil Nadu district", ""));
+    for (const city of session.collector_cities || []) {
+      cityPicker.add(new Option(city, city));
+    }
+  }
+  document.querySelector("#registerButton").disabled = !collectorRegistrationAvailable;
+  document.querySelector("#paRegisterButton").disabled = !paRegistrationAvailable;
+  document.querySelector("#publicRegisterButton").disabled = !publicRegistrationAvailable;
+  document.querySelector("#registrationSetupNote").hidden = collectorRegistrationAvailable;
+  document.querySelector("#paRegistrationSetupNote").hidden = paRegistrationAvailable;
+  document.querySelector("#publicRegistrationSetupNote").hidden = publicRegistrationAvailable;
 }
 
 function setNotice(element, message, visible = true) {
@@ -304,6 +463,247 @@ async function loadTasks() {
   }
 }
 
+function renderPaRequests(requests) {
+  const list = document.querySelector("#paApprovalList");
+  list.replaceChildren();
+  document.querySelector("#paApprovalHeading").textContent =
+    `PA registration requests${requests.length ? ` (${requests.length})` : ""}`;
+  if (!requests.length) {
+    list.append(makeText("No pending PA registration requests.", "empty-note"));
+    return;
+  }
+  for (const request of requests) {
+    const item = document.createElement("article");
+    item.className = "pa-approval-request";
+    const details = document.createElement("div");
+    details.className = "pa-approval-details";
+    details.append(
+      makeText(request.full_name, "pa-approval-name"),
+      makeText(request.email, "pa-approval-contact"),
+      makeText(request.phone, "pa-approval-contact"),
+    );
+    const actions = document.createElement("div");
+    actions.className = "pa-approval-actions";
+    const approveButton = document.createElement("button");
+    approveButton.type = "button";
+    approveButton.className = "button button-primary";
+    approveButton.textContent = "Accept";
+    approveButton.addEventListener("click", () => decidePaRequest(request, "approved"));
+    const rejectButton = document.createElement("button");
+    rejectButton.type = "button";
+    rejectButton.className = "button button-secondary pa-request-reject";
+    rejectButton.textContent = "Reject";
+    rejectButton.addEventListener("click", () => decidePaRequest(request, "rejected"));
+    actions.append(approveButton, rejectButton);
+    item.append(details, actions);
+    list.append(item);
+  }
+}
+
+async function loadPaRequests() {
+  if (currentRole !== "collector" || !currentCollectorProfile) return;
+  const card = document.querySelector("#paApprovalCard");
+  card.hidden = false;
+  try {
+    const data = await api("/api/pa-requests");
+    renderPaRequests(data.requests || []);
+    setNotice(document.querySelector("#paApprovalMessage"), "", false);
+  } catch (error) {
+    setNotice(document.querySelector("#paApprovalMessage"), error.message);
+  }
+}
+
+function renderPublicIssueKpis(data) {
+  const categories = data.category_counts || [];
+  const pie = document.querySelector("#publicIssuePie");
+  const legend = document.querySelector("#publicIssueLegend");
+  const total = categories.reduce((sum, item) => sum + item.count, 0);
+  let position = 0;
+  const slices = [];
+  legend.replaceChildren();
+  for (const item of categories.filter((entry) => entry.count > 0)) {
+    const color = PUBLIC_ISSUE_CATEGORY_COLORS[item.category] || PUBLIC_ISSUE_CATEGORY_COLORS.other;
+    const nextPosition = position + (item.count / (total || 1)) * 100;
+    slices.push(`${color} ${position}% ${nextPosition}%`);
+    position = nextPosition;
+    const legendItem = document.createElement("li");
+    const swatch = document.createElement("span");
+    swatch.className = "public-issue-legend-swatch";
+    swatch.style.setProperty("--issue-category-color", color);
+    const label = makeText(item.label, "public-issue-legend-label");
+    legendItem.append(swatch, label, makeText(displayNumber(item.count), "public-issue-legend-count"));
+    legend.append(legendItem);
+  }
+  pie.style.background = slices.length
+    ? `conic-gradient(${slices.join(", ")})`
+    : "#e8edf3";
+  pie.setAttribute(
+    "aria-label",
+    total
+      ? categories.map((item) => `${item.label}: ${item.count}`).join(", ")
+      : "No open issues",
+  );
+  if (!categories.some((item) => item.count > 0)) {
+    const emptyCategory = document.createElement("li");
+    emptyCategory.className = "empty-note";
+    emptyCategory.textContent = "No open category totals.";
+    legend.append(emptyCategory);
+  }
+  document.querySelector("#publicIssueOpenCount").textContent =
+    displayNumber(data.open_count || 0);
+}
+
+function renderCollectorPublicIssues(data) {
+  document.querySelector("#collectorPublicIssuesDistrict").textContent =
+    `Open reports for ${data.district} district`;
+  renderPublicIssueKpis(data);
+  const list = document.querySelector("#collectorPublicIssueList");
+  list.replaceChildren();
+  if (!data.issues?.length) {
+    list.append(makeText("No open public issues in this district.", "empty-state"));
+    return;
+  }
+  for (const issue of data.issues) {
+    const card = document.createElement("article");
+    card.className = "public-issue-item";
+    const heading = document.createElement("div");
+    heading.className = "public-issue-item-heading";
+    heading.append(
+      makeText(issue.category_label, "public-issue-category"),
+      makeText(issue.area_name, "public-issue-area"),
+      makeText(
+        `${displayNumber(issue.report_count)} resident report${issue.report_count === 1 ? "" : "s"}`,
+        "public-issue-report-count",
+      ),
+    );
+    card.append(heading, makeText(issue.description, "public-issue-description"));
+    const extraReports = (issue.reports || []).slice(1);
+    if (extraReports.length) {
+      const details = document.createElement("details");
+      details.className = "public-issue-more-details";
+      const summary = document.createElement("summary");
+      summary.className = "public-issue-details-summary";
+      summary.textContent =
+        `${extraReports.length} additional report detail${extraReports.length === 1 ? "" : "s"}`;
+      details.append(summary);
+      const reportList = document.createElement("ul");
+      for (const report of extraReports) {
+        const reportItem = document.createElement("li");
+        reportItem.className = "public-issue-details-text";
+        reportItem.textContent = report;
+        reportList.append(reportItem);
+      }
+      details.append(reportList);
+      card.append(details);
+    }
+    const actions = document.createElement("label");
+    actions.className = "public-issue-resolution";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.setAttribute("aria-label", `Mark ${issue.category_label} issue in ${issue.area_name} resolved`);
+    checkbox.addEventListener("change", () => resolvePublicIssue(issue, checkbox));
+    const resolutionText = document.createElement("span");
+    resolutionText.className = "public-issue-resolution-label";
+    resolutionText.textContent = "Mark resolved";
+    actions.append(checkbox, resolutionText);
+    card.append(actions);
+    list.append(card);
+  }
+}
+
+function updatePublicIssueCategoryPreview() {
+  const description = document.querySelector("#publicIssueDescription").value.trim();
+  const preview = document.querySelector("#publicIssueCategoryPreview");
+  if (!description) {
+    preview.textContent = "";
+    preview.hidden = true;
+    return;
+  }
+  const category = PUBLIC_ISSUE_CATEGORY_RULES.find(([, pattern]) => pattern.test(description))?.[0]
+    || "other";
+  preview.textContent = `Automatically categorized as ${PUBLIC_ISSUE_CATEGORY_LABELS[category]}.`;
+  preview.hidden = false;
+}
+
+async function loadCollectorPublicIssues() {
+  if (currentRole !== "collector" || !currentCollectorProfile) return;
+  const list = document.querySelector("#collectorPublicIssueList");
+  try {
+    const data = await api("/api/public-issues");
+    renderCollectorPublicIssues(data);
+    setNotice(document.querySelector("#collectorPublicIssuesError"), "", false);
+  } catch (error) {
+    list.replaceChildren(makeText("District public issues could not be loaded.", "empty-state"));
+    setNotice(document.querySelector("#collectorPublicIssuesError"), error.message);
+  }
+}
+
+async function loadPublicUserIssues() {
+  const list = document.querySelector("#publicUserIssueList");
+  try {
+    const data = await api("/api/public-issues");
+    list.replaceChildren();
+    if (!data.issues?.length) {
+      list.append(makeText("You have not reported any issues yet.", "empty-state"));
+      return;
+    }
+    for (const issue of data.issues) {
+      const card = document.createElement("article");
+      card.className = `public-issue-item public-user-issue-item${issue.status === "resolved" ? " is-resolved" : ""}`;
+      const heading = document.createElement("div");
+      heading.className = "public-issue-item-heading";
+      heading.append(
+        makeText(issue.category_label, "public-issue-category"),
+        makeText(issue.area_name, "public-issue-area"),
+        makeText(issue.status === "resolved" ? "Resolved" : "Open", "public-issue-status"),
+      );
+      card.append(heading, makeText(issue.your_details, "public-issue-description"));
+      const reportedAt = issue.reported_at ? `Reported ${formatIst(issue.reported_at)}` : "";
+      if (reportedAt) card.append(makeText(reportedAt, "public-issue-reported-at"));
+      list.append(card);
+    }
+  } catch (error) {
+    list.replaceChildren(makeText(`Your reports could not be loaded: ${error.message}`, "empty-state"));
+  }
+}
+
+async function resolvePublicIssue(issue, checkbox) {
+  checkbox.disabled = true;
+  try {
+    await api(`/api/public-issues/${issue.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ is_resolved: true }),
+    });
+    await loadCollectorPublicIssues();
+  } catch (error) {
+    setNotice(document.querySelector("#collectorPublicIssuesError"), error.message);
+    checkbox.checked = false;
+    checkbox.disabled = false;
+  }
+}
+
+async function decidePaRequest(request, decision) {
+  if (decision === "rejected" && !window.confirm(`Reject ${request.full_name}'s PA access request?`)) {
+    return;
+  }
+  setNotice(document.querySelector("#paApprovalMessage"), "", false);
+  try {
+    await api(`/api/pa-requests/${request.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ decision }),
+    });
+    await loadPaRequests();
+    setNotice(
+      document.querySelector("#paApprovalMessage"),
+      decision === "approved"
+        ? `${request.full_name} can now sign in as a PA.`
+        : `${request.full_name}'s request was rejected.`,
+    );
+  } catch (error) {
+    setNotice(document.querySelector("#paApprovalMessage"), error.message);
+  }
+}
+
 async function setTaskCompletion(task, isComplete) {
   try {
     await api(`/api/tasks/${task.id}`, {
@@ -351,11 +751,158 @@ async function deleteTask(task) {
 async function loadCollectorWorkspace() {
   await Promise.allSettled([
     loadDashboard(),
-    loadDistrictOptions(),
+    loadIncidentMapData(),
     loadBoundaries(),
-    loadSources(),
     loadIndexStatus(),
+    loadAssistantEvaluationMetrics(),
   ]);
+}
+
+async function loadAssistantEvaluationMetrics() {
+  const count = document.querySelector("#evaluationCount");
+  const accuracy = document.querySelector("#evaluationAccuracy");
+  const relevance = document.querySelector("#evaluationRelevance");
+  const hallucination = document.querySelector("#evaluationHallucination");
+  const note = document.querySelector("#evaluationNote");
+  try {
+    const data = await api("/api/assistant/evaluations");
+    const formatScore = (value) => (
+      Number.isFinite(Number(value)) && value !== null
+        ? `${Number(value).toFixed(1)}%`
+        : "—"
+    );
+    accuracy.textContent = formatScore(data.accuracy);
+    relevance.textContent = formatScore(data.relevance);
+    hallucination.textContent = (
+      data.hallucinationRate === null ? "N/A" : formatScore(data.hallucinationRate)
+    );
+    count.textContent =
+      `${data.evaluatedAnswers} evaluated in the past ${data.windowDays} days`;
+    const activity = [];
+    if (data.pendingAnswers) activity.push(`${data.pendingAnswers} pending`);
+    if (data.failedAnswers) activity.push(`${data.failedAnswers} not scored`);
+    if (activity.length) count.textContent += ` · ${activity.join(" · ")}`;
+    if (data.evaluatedAnswers === 0) {
+      note.textContent =
+        "No completed evaluations in this period yet. New Collector assistant answers are evaluated automatically. Scores are estimates from the configured Groq model against retrieved evidence, not human-verified ground truth; question and answer text are not stored with the metrics.";
+    } else {
+      note.textContent =
+        `Hallucination rate counts unsupported or contradicted factual claims (${data.unsupportedClaims} of ${data.factualClaims}). Scores are estimates from the configured Groq model against retrieved evidence, not human-verified ground truth; question and answer text are not stored with the metrics.`;
+    }
+    if (assistantEvaluationRefreshTimer) {
+      window.clearTimeout(assistantEvaluationRefreshTimer);
+      assistantEvaluationRefreshTimer = null;
+    }
+    if (data.pendingAnswers > 0) {
+      assistantEvaluationRefreshTimer = window.setTimeout(
+        loadAssistantEvaluationMetrics,
+        5000,
+      );
+    }
+  } catch (error) {
+    accuracy.textContent = "—";
+    relevance.textContent = "—";
+    hallucination.textContent = "—";
+    count.textContent = "Evaluation metrics unavailable";
+    note.textContent = error.message;
+  }
+}
+
+function renderDistrictIncidentKpis() {
+  const district = currentCollectorProfile?.city || "";
+  const districtData = district ? mapDistrictData.get(district) : null;
+  const totalElement = document.querySelector("#metricReported");
+  const caption = document.querySelector("#metricReportedCaption");
+  const heading = document.querySelector("#incidentCategoryHeading");
+  const pie = document.querySelector("#incidentCategoryPie");
+  const legend = document.querySelector("#incidentCategoryLegend");
+  const categoryDataReady = mapDistrictData.size > 0;
+
+  heading.textContent = district ? `${district} incident categories` : "District categories";
+  legend.replaceChildren();
+
+  if (!district) {
+    totalElement.textContent = "—";
+    caption.textContent = "Collector district is unavailable";
+    pie.style.background = "#e8edf3";
+    pie.setAttribute("aria-label", "Collector district is unavailable");
+    appendIncidentCategoryEmpty(legend, "Collector district is unavailable.");
+    return;
+  }
+  if (!categoryDataReady) {
+    totalElement.textContent = "—";
+    caption.textContent = `Loading incident data for ${district}…`;
+    pie.style.background = "#e8edf3";
+    pie.setAttribute("aria-label", `Loading incident categories for ${district}`);
+    appendIncidentCategoryEmpty(legend, "Loading incident data…");
+    return;
+  }
+  if (!districtData) {
+    totalElement.textContent = "—";
+    caption.textContent = `No incident data returned for ${district}`;
+    pie.style.background = "#e8edf3";
+    pie.setAttribute("aria-label", `No incident data returned for ${district}`);
+    appendIncidentCategoryEmpty(legend, "District incident data is unavailable.");
+    return;
+  }
+
+  const incidents = Array.isArray(districtData.incidents) ? districtData.incidents : [];
+  const parsedTotal = Number(districtData.totalCount);
+  const total = Number.isFinite(parsedTotal) ? parsedTotal : incidents.length;
+  totalElement.textContent = displayNumber(total);
+  caption.textContent = `${district} district · deduplicated reports in the past 7 days`;
+
+  const categoryCounts = new Map();
+  for (const incident of incidents) {
+    const category = String(incident.category || "other").toLowerCase();
+    const displayCategory = INCIDENT_CATEGORY_CHART_LABELS.has(category) ? category : "other";
+    const style = INCIDENT_CATEGORY_STYLE_BY_ID.get(displayCategory) ||
+      INCIDENT_CATEGORY_STYLE_BY_ID.get("other");
+    const label = INCIDENT_CATEGORY_CHART_LABELS.get(displayCategory);
+    const color = INCIDENT_CATEGORY_CHART_COLOR_OVERRIDES[displayCategory] || style.color;
+    const item = categoryCounts.get(displayCategory) || { label, color, count: 0 };
+    item.count += 1;
+    categoryCounts.set(displayCategory, item);
+  }
+
+  const categories = [...categoryCounts.entries()]
+    .map(([category, item]) => ({ category, ...item }))
+    .sort((left, right) => right.count - left.count || left.label.localeCompare(right.label));
+  const categorizedTotal = categories.reduce((sum, item) => sum + item.count, 0);
+  let position = 0;
+  const slices = categories.map((item) => {
+    const end = position + (item.count / categorizedTotal) * 100;
+    const slice = `${item.color} ${position}% ${end}%`;
+    position = end;
+    const row = document.createElement("li");
+    const swatch = document.createElement("span");
+    swatch.className = "incident-category-swatch";
+    swatch.style.backgroundColor = item.color;
+    row.append(
+      swatch,
+      makeText(item.label, "incident-category-label"),
+      makeText(displayNumber(item.count), "incident-category-count"),
+    );
+    legend.append(row);
+    return slice;
+  });
+  pie.style.background = slices.length ? `conic-gradient(${slices.join(", ")})` : "#e8edf3";
+  pie.setAttribute(
+    "aria-label",
+    categories.length
+      ? `${district} incident categories in the past 7 days: ${categories.map((item) => `${item.label}: ${item.count}`).join(", ")}`
+      : `No reported incidents in ${district} in the past 7 days`,
+  );
+  if (!categories.length) {
+    appendIncidentCategoryEmpty(legend, "No incidents reported in the past 7 days.");
+  }
+}
+
+function appendIncidentCategoryEmpty(legend, message) {
+  const empty = document.createElement("li");
+  empty.className = "metric-category-empty";
+  empty.textContent = message;
+  legend.append(empty);
 }
 
 function titleCase(value) {
@@ -364,20 +911,80 @@ function titleCase(value) {
     .replace(/\b[a-z]/g, (letter) => letter.toUpperCase());
 }
 
+function renderDistrictIncidentChart() {
+  const chart = document.querySelector("#districtIncidentChart");
+  const districtEntries = [...districtCounts.entries()];
+  const entries = districtEntries.filter(([, count]) => count > 0).sort(
+    ([leftName, leftCount], [rightName, rightCount]) =>
+      rightCount - leftCount || leftName.localeCompare(rightName),
+  );
+  const total = districtEntries.reduce((sum, [, count]) => sum + count, 0);
+  document.querySelector("#districtIncidentTotal").textContent =
+    districtEntries.length ? displayNumber(total) : "—";
+  document.querySelector("#districtIncidentTotalCaption").textContent =
+    districtEntries.length
+      ? `${entries.length} of ${districtEntries.length} districts with reports`
+      : "Map counts unavailable";
+
+  if (!districtEntries.length || !entries.length) {
+    const empty = document.createElement("li");
+    empty.className = "empty-state";
+    empty.textContent = districtEntries.length
+      ? "No districts have reported incidents in the past 7 days."
+      : "District incident counts are not available.";
+    chart.replaceChildren(empty);
+    return;
+  }
+
+  const maxCount = Math.max(1, ...entries.map(([, count]) => count));
+  const rows = entries.map(([district, count]) => {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "district-count-bar";
+    button.dataset.district = district;
+    const incidentLabel = count === 1 ? "incident" : "incidents";
+    button.setAttribute(
+      "aria-label",
+      `${district}: ${count} ${incidentLabel} in the past 7 days. Select to view this district on the map.`,
+    );
+    button.setAttribute("aria-pressed", String(selectedDistrict.value === district));
+
+    const name = document.createElement("span");
+    name.className = "district-count-name";
+    name.textContent = district;
+
+    const track = document.createElement("span");
+    track.className = "district-count-track";
+    track.setAttribute("aria-hidden", "true");
+    const fill = document.createElement("span");
+    fill.className = "district-count-fill";
+    fill.style.width = `${(count / maxCount) * 100}%`;
+    track.append(fill);
+
+    const value = document.createElement("strong");
+    value.className = "district-count-value";
+    value.textContent = displayNumber(count);
+    button.append(name, track, value);
+    button.addEventListener("click", () => {
+      void selectDistrict(district);
+      document.querySelector("#districts").scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    item.append(button);
+    return item;
+  });
+  chart.replaceChildren(...rows);
+}
+
+function updateDistrictIncidentChartSelection() {
+  document.querySelectorAll(".district-count-bar").forEach((button) => {
+    const selected = button.dataset.district === selectedDistrict.value;
+    button.classList.toggle("is-selected", selected);
+    button.setAttribute("aria-pressed", String(selected));
+  });
+}
+
 function renderDashboard(data) {
-  document.querySelector("#metricReported").textContent = displayNumber(data.reported_incidents_30d);
-  document.querySelector("#metricReportedCaption").textContent =
-    `${displayNumber(data.reported_districts_30d)} district(s) named; reports are unverified`;
-
-  const trend = data.emerging_issues;
-  document.querySelector("#metricEmerging").textContent =
-    trend ? displayNumber(trend.count) : "Data unavailable";
-  document.querySelector("#metricEmergingCaption").textContent = trend
-    ? `${trend.recent_total} reports in the last 7 days vs ${trend.previous_total} in the preceding 7 days`
-    : "Insufficient dated incident records for a 7-day comparison";
-
-  document.querySelector("#metricActions").textContent = "Data unavailable";
-
   const freshness = data.freshness;
   document.querySelector("#metricFreshness").textContent =
     freshness ? formatIst(freshness, { dateStyle: "short", timeStyle: "short" }) : "Unknown";
@@ -398,14 +1005,9 @@ function renderDashboard(data) {
       `TNGIS accident metrics could not be refreshed: ${data.tngis_error}`,
     );
   }
-  districtCounts = new Map(Object.entries(data.reported_by_district || {}));
-  districtCategoryCounts = new Map(
-    Object.entries(data.reported_categories_by_district || {}),
-  );
   document.querySelector("#lastUpdated").textContent =
     `Dashboard loaded ${formatIst(new Date().toISOString(), { timeStyle: "short" })}`;
   updateMapSelection();
-  updateMapCategoryColors();
 }
 
 function getDistrictRings(feature) {
@@ -462,6 +1064,7 @@ function renderMap(features) {
     offsetX + (longitude - bounds.minX) * scale,
     offsetY + (bounds.maxY - latitude) * scale,
   ];
+  mapProject = project;
 
   for (const feature of features) {
     const district = feature.properties?.district;
@@ -482,7 +1085,7 @@ function renderMap(features) {
     path.setAttribute("data-district", district);
     path.setAttribute("tabindex", "0");
     path.setAttribute("role", "button");
-    path.setAttribute("aria-label", `${district}, ${districtCounts.get(district) || 0} reported incident records`);
+    path.setAttribute("aria-label", `${district}, ${districtCounts.get(district) || 0} reports in the past 7 days`);
     const title = document.createElementNS("http://www.w3.org/2000/svg", "title");
     title.textContent = `${district} · ${districtCounts.get(district) || 0} reported records`;
     path.append(title);
@@ -498,24 +1101,23 @@ function renderMap(features) {
   loading.hidden = true;
   updateMapSelection();
   updateMapCategoryColors();
+  zoomMapToDistrict(selectedDistrict.value);
+  renderMapMarkers();
 }
 
 function updateMapCategoryColors() {
   for (const shape of document.querySelectorAll(".district-shape")) {
     const district = shape.getAttribute("data-district");
-    const categories = districtCategoryCounts.get(district) || {};
-    const dominantCategory = Object.entries(categories)
-      .sort(([categoryA, countA], [categoryB, countB]) =>
-        countB - countA || categoryA.localeCompare(categoryB),
-      )[0]?.[0];
+    const districtData = mapDistrictData.get(district);
+    const dominantCategory = districtData?.dominantCategory;
     const style = INCIDENT_CATEGORY_STYLE_BY_ID.get(dominantCategory) ||
       INCIDENT_CATEGORY_STYLE_BY_ID.get("other");
     shape.style.setProperty("--district-fill", dominantCategory ? style.color : "#E8EDF3");
-    const reportCount = districtCounts.get(district) || 0;
+    const reportCount = districtData?.totalCount || 0;
     const categoryLabel = dominantCategory
       ? INCIDENT_CATEGORY_STYLE_BY_ID.get(dominantCategory)?.label || "Other incidents"
       : "no category-coded reports";
-    const description = `${district} · ${reportCount} reported records · ${categoryLabel}`;
+    const description = `${district} · ${reportCount} reports in the past 7 days · ${categoryLabel}`;
     shape.setAttribute("aria-label", description);
     const title = shape.querySelector("title");
     if (title) title.textContent = description;
@@ -544,6 +1146,7 @@ function updateMapSelection() {
     shape.classList.toggle("is-selected", selected);
     shape.setAttribute("aria-pressed", String(selected));
   });
+  updateDistrictIncidentChartSelection();
 }
 
 async function loadBoundaries() {
@@ -557,7 +1160,7 @@ async function loadBoundaries() {
       ? ` Feature vintage: ${data.vintages.join(", ")}.`
       : " Feature vintage not specified by the source.";
     document.querySelector("#mapDisclaimer").textContent =
-      `${data.source || "Community boundary source"}.${vintage} This dataset has not been independently certified by the Tamil Nadu Government; verify boundaries before official decisions.`;
+      `${data.source || "Community boundary source"}.${vintage} Incident counts include dated, deduplicated reports published in the past 7 days. Reports and boundaries are unverified; verify before official decisions.`;
   } catch (error) {
     sourceLabel.textContent = "Boundary data unavailable";
     document.querySelector("#mapLoading").textContent = error.message;
@@ -565,20 +1168,151 @@ async function loadBoundaries() {
   }
 }
 
-async function loadDistrictOptions() {
-  const data = await api("/api/districts");
-  for (const item of data.districts || []) {
+function applyIncidentMapData(data) {
+  const districtEntries = Object.entries(data.districts || {});
+  mapDistrictData = new Map(districtEntries);
+  districtCounts = new Map(
+    districtEntries.map(([name, district]) => [name, Number(district.totalCount) || 0]),
+  );
+  renderDistrictIncidentKpis();
+  renderDistrictIncidentChart();
+  const placeholder = districtPicker.querySelector('option[value=""]');
+  districtPicker.replaceChildren(placeholder);
+  for (const [name, district] of districtEntries) {
     const option = document.createElement("option");
-    option.value = item.name;
-    option.textContent = `${item.name} · ${item.reported_incidents}`;
+    option.value = name;
+    option.textContent = `${name} · ${district.totalCount || 0}`;
     districtPicker.append(option);
   }
+  const updated = document.querySelector("#mapLastUpdated");
+  updated.textContent = data.lastUpdated
+    ? `Last updated ${formatIst(data.lastUpdated, { dateStyle: "short", timeStyle: "short" })}`
+    : "Last updated: —";
+  updateMapCategoryColors();
+  renderMapMarkers();
+  if (selectedDistrict.value) void selectDistrict(selectedDistrict.value);
 }
+
+async function loadIncidentMapData() {
+  try {
+    applyIncidentMapData(await api("/api/incidents"));
+  } catch (error) {
+    document.querySelector("#mapLastUpdated").textContent = "Last updated unavailable";
+    setNotice(document.querySelector("#pageError"), `Incident map data could not be loaded: ${error.message}`);
+  }
+}
+
+function zoomMapToDistrict(district) {
+  const map = document.querySelector("#districtMap");
+  if (!district) {
+    map.setAttribute("viewBox", "0 0 640 700");
+    return;
+  }
+  const shape = map.querySelector(
+    `.district-shape[data-district="${CSS.escape(district)}"]`,
+  );
+  if (!shape) return;
+  const bounds = shape.getBBox();
+  const width = Math.max(bounds.width * 1.8, 92);
+  const height = width * (700 / 640);
+  const centerX = bounds.x + bounds.width / 2;
+  const centerY = bounds.y + bounds.height / 2;
+  map.setAttribute(
+    "viewBox",
+    `${centerX - width / 2} ${centerY - height / 2} ${width} ${height}`,
+  );
+}
+
+function showMapIncidentPopup(incident) {
+  const popup = document.querySelector("#mapIncidentPopup");
+  document.querySelector("#mapIncidentPopupTitle").textContent = incident.title || "Incident report";
+  document.querySelector("#mapIncidentPopupCategory").textContent =
+    INCIDENT_CATEGORY_STYLE_BY_ID.get(incident.category)?.label ||
+    titleCase(incident.category);
+  document.querySelector("#mapIncidentPopupPlace").textContent =
+    `Place: ${incident.placeName || "Not specified"} · Source: ${incident.source || "Google News"}`;
+  const link = document.querySelector("#mapIncidentPopupSource");
+  if (typeof incident.url === "string" && incident.url.startsWith("https://")) {
+    link.href = incident.url;
+    link.hidden = false;
+  } else {
+    link.removeAttribute("href");
+    link.hidden = true;
+  }
+  popup.hidden = false;
+}
+
+function renderMapMarkers() {
+  const map = document.querySelector("#districtMap");
+  map.querySelector(".incident-markers")?.remove();
+  const district = selectedDistrict.value;
+  const data = mapDistrictData.get(district);
+  if (!district || !data || !mapProject) return;
+
+  const markers = svgElement("g", {
+    class: "incident-markers",
+    "aria-label": `${data.incidents.length} incident markers in ${district}`,
+  });
+  for (const incident of data.incidents) {
+    if (
+      incident.lat === null || incident.lat === undefined
+      || incident.lon === null || incident.lon === undefined
+      || !Number.isFinite(Number(incident.lat))
+      || !Number.isFinite(Number(incident.lon))
+    ) continue;
+    const [x, y] = mapProject([Number(incident.lon), Number(incident.lat)]);
+    const marker = svgElement("g", {
+      class: "incident-marker",
+      tabindex: "0",
+      role: "button",
+      "aria-label": `${incident.title}, ${titleCase(incident.category)}, ${incident.placeName}`,
+    });
+    marker.append(svgElement("circle", { cx: x, cy: y, r: 5 }));
+    const title = svgElement("title");
+    title.textContent = `${incident.title} · ${incident.placeName}`;
+    marker.append(title);
+    marker.addEventListener("click", () => showMapIncidentPopup(incident));
+    marker.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        showMapIncidentPopup(incident);
+      }
+    });
+    markers.append(marker);
+  }
+  map.append(markers);
+}
+
+function renderMapIncident(incident) {
+  return renderIncident({
+    title: incident.title,
+    category: incident.category,
+    published_at: incident.publishedAt,
+    description: `Place: ${incident.placeName || "Not specified"}`,
+    sources: [{
+      source_name: incident.source,
+      source_url: incident.url,
+      published_at: incident.publishedAt,
+    }],
+  });
+}
+
+function closeMapIncidentPopup() {
+  document.querySelector("#mapIncidentPopup").hidden = true;
+}
+
+document.querySelector("#closeMapIncidentPopup").addEventListener(
+  "click",
+  closeMapIncidentPopup,
+);
 
 async function selectDistrict(district) {
   selectedDistrict.value = district || "";
   districtPicker.value = selectedDistrict.value;
   updateMapSelection();
+  zoomMapToDistrict(selectedDistrict.value);
+  closeMapIncidentPopup();
+  renderMapMarkers();
   const title = document.querySelector("#districtDetailTitle");
   const count = document.querySelector("#districtIncidentCount");
   const summary = document.querySelector("#districtDetailSummary");
@@ -593,7 +1327,7 @@ async function selectDistrict(district) {
     summary.textContent = "Choose a district on the map or from the list to see reported information.";
     categories.replaceChildren(makeText("Select a district to view categories.", "empty-note"));
     incidentListTitle.textContent = "District incident reports";
-    incidentList.replaceChildren(makeText("Select a district to load its ingested reports.", "empty-state"));
+    incidentList.replaceChildren(makeText("Select a district to view its reported incidents.", "empty-state"));
     askButton.disabled = true;
     updateChatDistrictContext();
     return;
@@ -603,33 +1337,32 @@ async function selectDistrict(district) {
   count.textContent = "Loading…";
   summary.textContent = "The configured feeds do not provide verified active status or severity.";
   categories.replaceChildren();
-  incidentListTitle.textContent = `${district} · reported incident records`;
+  incidentListTitle.textContent = `${district} · reports from the past 7 days`;
   incidentList.replaceChildren(makeText("Loading incident reports…", "empty-state"));
   askButton.disabled = false;
   updateChatDistrictContext();
 
   try {
-    const data = await api(`/api/incidents?district=${encodeURIComponent(district)}`);
-    const incidents = data.incidents || [];
+    const incidents = mapDistrictData.get(district)?.incidents || [];
     count.textContent = new Intl.NumberFormat("en-IN").format(incidents.length);
     if (!incidents.length) {
       summary.textContent =
-        "No ingested reports are available for this district. This does not mean no incidents occurred.";
-      categories.replaceChildren(makeText("No reported categories in the current records.", "empty-note"));
+        "No matching reports were found in the past 7 days. This does not mean no incidents occurred.";
+      categories.replaceChildren(makeText("No reports in the past 7 days.", "empty-note"));
       incidentList.replaceChildren(makeText(
-        "No ingested reports are available. This does not mean no incidents occurred.",
+        "No reports were found in the past 7 days. This does not mean no incidents occurred.",
         "empty-state",
       ));
       return;
     }
     const categoryNames = [...new Set(incidents.map((record) => titleCase(record.category)))];
-    summary.textContent = `${incidents.length} unique ingested report record(s). These are unverified reports, not verified active incidents.`;
+    summary.textContent = `${incidents.length} deduplicated reports from the past 7 days. These are unverified reports, not a complete incident register.`;
     for (const category of categoryNames) {
       const tag = makeText(category, "category-tag");
       applyCategoryColor(tag, category.replaceAll(" ", "_").toLowerCase());
       categories.append(tag);
     }
-    incidentList.replaceChildren(...incidents.slice(0, 10).map(renderIncident));
+    incidentList.replaceChildren(...incidents.slice(0, 10).map(renderMapIncident));
   } catch (error) {
     count.textContent = "Unavailable";
     incidentList.replaceChildren(makeText(error.message, "empty-state"));
@@ -693,7 +1426,7 @@ function appendSourceSection(message, sources) {
   if (!validSources.length) return;
   const sourceSection = document.createElement("div");
   sourceSection.className = "answer-sources";
-  sourceSection.append(makeText("Sources retrieved", "answer-sources-heading"));
+  sourceSection.append(makeText("Sources used", "answer-sources-heading"));
   for (const source of validSources) {
     const link = document.createElement("a");
     link.href = source.url;
@@ -1201,6 +1934,7 @@ async function askQuestion(question) {
     }
     chatHistory.push({ role: "assistant", content: response.answer });
     document.querySelector("#userLinks").value = "";
+    void loadAssistantEvaluationMetrics();
   } catch (error) {
     loading.querySelector(".chat-message-content").textContent = error.message;
     loading.classList.add("chat-message-error");
@@ -1208,39 +1942,6 @@ async function askQuestion(question) {
   } finally {
     sendQuestion.disabled = false;
     chatQuestion.focus();
-  }
-}
-
-async function loadSources() {
-  const data = await api("/api/sources");
-  const list = document.querySelector("#sourceList");
-  list.replaceChildren();
-  for (const source of data.sources || []) {
-    const row = document.createElement("div");
-    row.className = "source-row";
-    const dot = document.createElement("span");
-    dot.className = `source-dot ${source.evidence_level === "official" ? "source-dot-official" : ""}`;
-    dot.setAttribute("aria-hidden", "true");
-    const details = document.createElement("div");
-    details.className = "source-row-details";
-    const name = document.createElement("strong");
-    name.textContent = source.name;
-    const meta = document.createElement("span");
-    meta.textContent = `${titleCase(source.evidence_level)} · ${titleCase(source.type)}`;
-    details.append(name, meta);
-    if (source.url?.startsWith("https://")) {
-      const link = document.createElement("a");
-      link.href = source.url;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      link.className = "source-open-link";
-      link.setAttribute("aria-label", `Open ${source.name}`);
-      link.textContent = "↗";
-      row.append(dot, details, link);
-    } else {
-      row.append(dot, details);
-    }
-    list.append(row);
   }
 }
 
@@ -1270,8 +1971,10 @@ async function loadDashboard() {
   try {
     const data = await api("/api/dashboard");
     renderDashboard(data);
+    return data;
   } catch (error) {
     setNotice(document.querySelector("#pageError"), `Dashboard data could not be loaded: ${error.message}`);
+    return null;
   }
 }
 
@@ -1297,12 +2000,152 @@ loginForm.addEventListener("submit", async (event) => {
   }
 });
 
+document.querySelector("#showRegistration").addEventListener("click", () => {
+  document.querySelector("#signInPanel").hidden = true;
+  document.querySelector("#paRegistrationPanel").hidden = true;
+  document.querySelector("#publicRegistrationPanel").hidden = true;
+  document.querySelector("#registrationPanel").hidden = false;
+  document.querySelector("#collectorFullName").focus();
+});
+
+document.querySelector("#showSignIn").addEventListener("click", () => {
+  document.querySelector("#registrationPanel").hidden = true;
+  document.querySelector("#paRegistrationPanel").hidden = true;
+  document.querySelector("#publicRegistrationPanel").hidden = true;
+  document.querySelector("#signInPanel").hidden = false;
+  document.querySelector("#username").focus();
+});
+
+document.querySelector("#showPaRegistration").addEventListener("click", () => {
+  document.querySelector("#signInPanel").hidden = true;
+  document.querySelector("#registrationPanel").hidden = true;
+  document.querySelector("#publicRegistrationPanel").hidden = true;
+  document.querySelector("#paRegistrationPanel").hidden = false;
+  document.querySelector("#paFullName").focus();
+});
+
+document.querySelector("#showSignInFromPa").addEventListener("click", () => {
+  document.querySelector("#paRegistrationPanel").hidden = true;
+  document.querySelector("#registrationPanel").hidden = true;
+  document.querySelector("#publicRegistrationPanel").hidden = true;
+  document.querySelector("#signInPanel").hidden = false;
+  document.querySelector("#username").focus();
+});
+
+document.querySelector("#showPublicRegistration").addEventListener("click", () => {
+  document.querySelector("#signInPanel").hidden = true;
+  document.querySelector("#registrationPanel").hidden = true;
+  document.querySelector("#paRegistrationPanel").hidden = true;
+  document.querySelector("#publicRegistrationPanel").hidden = false;
+  document.querySelector("#publicFullName").focus();
+});
+
+document.querySelector("#showSignInFromPublic").addEventListener("click", () => {
+  document.querySelector("#publicRegistrationPanel").hidden = true;
+  document.querySelector("#registrationPanel").hidden = true;
+  document.querySelector("#paRegistrationPanel").hidden = true;
+  document.querySelector("#signInPanel").hidden = false;
+  document.querySelector("#username").focus();
+});
+
+registrationForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!collectorRegistrationAvailable) return;
+  const button = document.querySelector("#registerButton");
+  button.disabled = true;
+  setNotice(document.querySelector("#registrationMessage"), "", false);
+  try {
+    const session = await api("/api/register", {
+      method: "POST",
+      body: JSON.stringify({
+        full_name: document.querySelector("#collectorFullName").value,
+        email: document.querySelector("#collectorEmail").value,
+        phone: document.querySelector("#collectorPhone").value,
+        city: document.querySelector("#collectorCity").value,
+        password: document.querySelector("#collectorPassword").value,
+        password_confirmation: document.querySelector("#collectorPasswordConfirmation").value,
+      }),
+    });
+    registrationForm.reset();
+    await enterDashboard(session);
+  } catch (error) {
+    setNotice(document.querySelector("#registrationMessage"), error.message);
+  } finally {
+    button.disabled = !collectorRegistrationAvailable;
+  }
+});
+
+publicRegistrationForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!publicRegistrationAvailable) return;
+  const button = document.querySelector("#publicRegisterButton");
+  button.disabled = true;
+  setNotice(document.querySelector("#publicRegistrationMessage"), "", false);
+  try {
+    const session = await api("/api/register-public", {
+      method: "POST",
+      body: JSON.stringify({
+        full_name: document.querySelector("#publicFullName").value,
+        age: Number(document.querySelector("#publicAge").value),
+        email: document.querySelector("#publicEmail").value,
+        phone: document.querySelector("#publicPhone").value,
+        district: document.querySelector("#publicDistrict").value,
+        area: document.querySelector("#publicArea").value,
+        password: document.querySelector("#publicPassword").value,
+        password_confirmation: document.querySelector("#publicPasswordConfirmation").value,
+      }),
+    });
+    publicRegistrationForm.reset();
+    await enterDashboard(session);
+  } catch (error) {
+    setNotice(document.querySelector("#publicRegistrationMessage"), error.message);
+  } finally {
+    button.disabled = !publicRegistrationAvailable;
+  }
+});
+
+paRegistrationForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!paRegistrationAvailable) return;
+  const button = document.querySelector("#paRegisterButton");
+  button.disabled = true;
+  setNotice(document.querySelector("#paRegistrationMessage"), "", false);
+  try {
+    const result = await api("/api/register-pa", {
+      method: "POST",
+      body: JSON.stringify({
+        full_name: document.querySelector("#paFullName").value,
+        email: document.querySelector("#paEmail").value,
+        phone: document.querySelector("#paPhone").value,
+        city: document.querySelector("#paCity").value,
+        password: document.querySelector("#paPassword").value,
+        password_confirmation: document.querySelector("#paPasswordConfirmation").value,
+      }),
+    });
+    paRegistrationForm.reset();
+    setNotice(document.querySelector("#paRegistrationMessage"), result.message);
+  } catch (error) {
+    setNotice(document.querySelector("#paRegistrationMessage"), error.message);
+  } finally {
+    button.disabled = !paRegistrationAvailable;
+  }
+});
+
 async function enterDashboard(session) {
   showDashboard();
   configureSiteNavigation(session);
+  document.querySelector("#collectorWorkspace").hidden = true;
+  document.querySelector("#collectorMinutesPage").hidden = true;
+  document.querySelector("#collectorPublicIssuesPage").hidden = true;
+  document.querySelector("#paWorkspace").hidden = true;
   renderMapCategoryLegend();
   setNotice(document.querySelector("#pageError"), "", false);
-  await showSite(currentRole === "pa" ? "pa" : "collector");
+  if (currentRole === "public") {
+    document.querySelector("#publicWorkspace").hidden = false;
+    await loadPublicUserIssues();
+  } else {
+    await showSite(currentRole === "pa" ? "pa" : "collector");
+  }
 }
 
 logoutButton.addEventListener("click", async () => {
@@ -1315,6 +2158,183 @@ logoutButton.addEventListener("click", async () => {
 
 document.querySelector("#collectorSiteButton").addEventListener("click", () => showSite("collector"));
 document.querySelector("#paSiteButton").addEventListener("click", () => showSite("pa"));
+document.querySelector("#workspaceMenuButton").addEventListener("click", () => {
+  const isOpening = document.querySelector("#siteSidebar").hidden;
+  setWorkspaceSidebarOpen(isOpening, !isOpening);
+});
+document.querySelector("#closeWorkspaceMenu").addEventListener("click", () => {
+  setWorkspaceSidebarOpen(false, true);
+});
+document.querySelector("#sidebarBackdrop").addEventListener("click", () => {
+  setWorkspaceSidebarOpen(false, true);
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !document.querySelector("#siteSidebar").hidden) {
+    setWorkspaceSidebarOpen(false, true);
+  }
+});
+document.querySelector("#refreshPaRequests").addEventListener("click", loadPaRequests);
+document.querySelector("#refreshPublicIssues").addEventListener("click", loadPublicUserIssues);
+document.querySelector("#refreshCollectorPublicIssues").addEventListener("click", loadCollectorPublicIssues);
+document.querySelector("#openCollectorPublicIssues").addEventListener("click", async () => {
+  document.querySelector("#collectorWorkspace").hidden = true;
+  document.querySelector("#collectorMinutesPage").hidden = true;
+  const page = document.querySelector("#collectorPublicIssuesPage");
+  page.hidden = false;
+  document.querySelector("#collectorPublicIssuesPageHeading").focus();
+  await loadCollectorPublicIssues();
+});
+
+document.querySelector("#publicIssueForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = document.querySelector("#submitPublicIssue");
+  button.disabled = true;
+  setNotice(document.querySelector("#publicIssueError"), "", false);
+  setNotice(document.querySelector("#publicIssueMessage"), "", false);
+  setNotice(document.querySelector("#publicIssueFormMessage"), "", false);
+  try {
+    const response = await api("/api/public-issues", {
+      method: "POST",
+      body: JSON.stringify({
+        area_name: document.querySelector("#publicIssueArea").value,
+        description: document.querySelector("#publicIssueDescription").value,
+      }),
+    });
+    if (
+      !response.issue
+      || typeof response.issue.category_label !== "string"
+      || typeof response.issue.district !== "string"
+    ) {
+      await loadPublicUserIssues();
+      throw new Error("The report response was incomplete. Check Your Reports before submitting again.");
+    }
+    document.querySelector("#publicIssueDescription").value = "";
+    updatePublicIssueCategoryPreview();
+    setNotice(
+      document.querySelector("#publicIssueMessage"),
+      `Your ${response.issue.category_label} report was saved for ${response.issue.district}. Reports for the same open issue and area are grouped together.`,
+    );
+    await loadPublicUserIssues();
+  } catch (error) {
+    setNotice(document.querySelector("#publicIssueError"), error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+document.querySelector("#publicIssueDescription").addEventListener(
+  "input",
+  updatePublicIssueCategoryPreview,
+);
+
+document.querySelector("#openMeetingMinutes").addEventListener("click", () => {
+  document.querySelector("#collectorWorkspace").hidden = true;
+  document.querySelector("#collectorMinutesPage").hidden = false;
+  document.querySelector("#meetingQueryDate").focus();
+});
+
+document.querySelector("#backToCollector").addEventListener("click", () => showSite("collector"));
+document.querySelector("#backFromCollectorPublicIssues").addEventListener("click", () => showSite("collector"));
+
+document.querySelector("#openMeetingUpload").addEventListener("click", () => {
+  document.querySelector("#paHome").hidden = true;
+  document.querySelector("#paMeetingUploadPage").hidden = false;
+  document.querySelector("#meetingUploadDate").focus();
+});
+
+document.querySelector("#backToPaWorkspace").addEventListener("click", () => {
+  document.querySelector("#paMeetingUploadPage").hidden = true;
+  document.querySelector("#paHome").hidden = false;
+});
+
+document.querySelector("#meetingUploadForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const submitButton = document.querySelector("#uploadMeetingMinutes");
+  setNotice(document.querySelector("#meetingUploadError"), "", false);
+  setNotice(document.querySelector("#meetingUploadSuccess"), "", false);
+  submitButton.disabled = true;
+  try {
+    const result = await api("/api/meeting-minutes/upload", {
+      method: "POST",
+      body: JSON.stringify({
+        meeting_date: document.querySelector("#meetingUploadDate").value,
+        department: document.querySelector("#meetingDepartment").value,
+        information: document.querySelector("#meetingInformation").value,
+      }),
+    });
+    document.querySelector("#meetingUploadForm").reset();
+    setNotice(
+      document.querySelector("#meetingUploadSuccess"),
+      `Uploaded ${result.department} meeting information for ${formatTaskDate(result.meeting_date)}. The Collector can now search these notes.`,
+    );
+  } catch (error) {
+    setNotice(document.querySelector("#meetingUploadError"), error.message);
+  } finally {
+    submitButton.disabled = false;
+  }
+});
+
+function appendMeetingChatMessage(role, text, references = []) {
+  const messages = document.querySelector("#meetingChatMessages");
+  messages.querySelector(".empty-state")?.remove();
+  const message = document.createElement("article");
+  message.className = `chat-message chat-message-${role}`;
+  const label = document.createElement("p");
+  label.className = "chat-message-label";
+  label.textContent = role === "assistant" ? "Meeting minutes assistant" : "Collector";
+  const content = document.createElement("div");
+  content.className = "chat-message-content";
+  content.textContent = text;
+  message.append(label, content);
+  if (references.length) {
+    const referenceNote = document.createElement("p");
+    referenceNote.className = "meeting-reference-note";
+    referenceNote.textContent = `Retrieved from: ${references.map(
+      (reference) => `${reference.department} · ${formatTaskDate(reference.meeting_date)}`,
+    ).join("; ")}`;
+    message.append(referenceNote);
+  }
+  messages.append(message);
+  messages.scrollTop = messages.scrollHeight;
+  return message;
+}
+
+document.querySelector("#meetingChatForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const meetingDate = document.querySelector("#meetingQueryDate").value;
+  const question = document.querySelector("#meetingQuestion").value.trim();
+  if (!meetingDate || !question) return;
+  setNotice(document.querySelector("#meetingChatError"), "", false);
+  document.querySelector("#meetingChatStatus").textContent = "Searching uploaded meeting notes…";
+  appendMeetingChatMessage("user", `${formatTaskDate(meetingDate)}\n${question}`);
+  const responseMessage = appendMeetingChatMessage("assistant", "Reviewing the meeting notes…");
+  const submitButton = document.querySelector("#askMeetingQuestion");
+  submitButton.disabled = true;
+  try {
+    const result = await api("/api/meeting-minutes/chat", {
+      method: "POST",
+      body: JSON.stringify({ meeting_date: meetingDate, question }),
+    });
+    responseMessage.querySelector(".chat-message-content").textContent = result.answer;
+    if (result.references?.length) {
+      const referenceNote = document.createElement("p");
+      referenceNote.className = "meeting-reference-note";
+      referenceNote.textContent = `Retrieved from: ${result.references.map(
+        (reference) => `${reference.department} · ${formatTaskDate(reference.meeting_date)}`,
+      ).join("; ")}`;
+      responseMessage.append(referenceNote);
+    }
+    document.querySelector("#meetingQuestion").value = "";
+  } catch (error) {
+    responseMessage.classList.add("chat-message-error");
+    responseMessage.querySelector(".chat-message-content").textContent = error.message;
+    setNotice(document.querySelector("#meetingChatError"), error.message);
+  } finally {
+    document.querySelector("#meetingChatStatus").textContent = "";
+    submitButton.disabled = false;
+    document.querySelector("#meetingQuestion").focus();
+  }
+});
 
 document.querySelector("#taskForm").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -1379,25 +2399,30 @@ document.querySelector("#toggleLinks").addEventListener("click", (event) => {
 
 document.querySelector("#refreshButton").addEventListener("click", async (event) => {
   const button = event.currentTarget;
+  const label = button.querySelector(".refresh-button-label");
   button.disabled = true;
-  setNotice(document.querySelector("#refreshMessage"), "Refreshing configured incident sources and TNGIS metrics…");
+  button.setAttribute("aria-busy", "true");
+  label.textContent = "Refreshing incident data…";
+  setNotice(document.querySelector("#refreshMessage"), "Searching Google News RSS in English and Tamil for the past 7 days…");
   try {
-    const result = await api("/api/refresh", { method: "POST", body: "{}" });
-    const added = (result.results || []).reduce((total, item) => total + (item.incidents_added || 0), 0);
-    const sourceSummary = (result.results || []).map((item) => `${item.source}: ${item.records_seen} record(s)`).join(" · ");
-    const summary = `Refresh complete. ${added} new incident record(s) added.${sourceSummary ? ` ${sourceSummary}.` : ""}`;
-    setNotice(document.querySelector("#refreshMessage"), summary);
-    if (result.errors?.length) {
-      setNotice(document.querySelector("#pageError"), result.errors.join(" · "));
+    const result = await api("/api/incidents/refresh", { method: "POST", body: "{}" });
+    applyIncidentMapData(result);
+    if (result.refresh?.geocodingWarnings?.length) {
+      setNotice(
+        document.querySelector("#pageError"),
+        `Some incident locations could not be geocoded: ${result.refresh.geocodingWarnings.join(" · ")}`,
+      );
     } else {
       setNotice(document.querySelector("#pageError"), "", false);
     }
-    await loadDashboard();
-    if (selectedDistrict.value) await selectDistrict(selectedDistrict.value);
+    const summary = `Refresh complete. ${displayNumber(result.refresh?.uniqueIncidents || 0)} unique incident(s) across ${displayNumber(result.refresh?.feedsQueried || 0)} English and Tamil feeds.`;
+    setNotice(document.querySelector("#refreshMessage"), summary);
   } catch (error) {
     setNotice(document.querySelector("#refreshMessage"), `Refresh failed: ${error.message}`);
   } finally {
     button.disabled = false;
+    button.setAttribute("aria-busy", "false");
+    label.textContent = "Refresh incident data";
   }
 });
 
@@ -1485,6 +2510,7 @@ document.querySelector("#recordButton").addEventListener("click", async (event) 
 async function initialise() {
   try {
     const session = await api("/api/session");
+    configureRegistration(session);
     loginSetupNote.hidden = session.login_configured;
     if (session.authenticated) await enterDashboard(session);
     else showLogin();

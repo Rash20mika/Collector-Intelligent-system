@@ -3,16 +3,138 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
+
+from groq import APIError
 
 import incident_dashboard
 import web_app
 
 
+class FakeWorkspaceConnection:
+    def __init__(self):
+        self.tasks = {}
+        self.minutes = {}
+        self.next_task_id = 1
+        self.next_minutes_id = 1
+        self.result = None
+        self.results = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def execute(self, query, params=None):
+        normalized_query = " ".join(query.split()).lower()
+        params = params or ()
+        self.result = None
+        self.results = []
+        if normalized_query.startswith("insert into collector_tasks"):
+            task_id = self.next_task_id
+            self.next_task_id += 1
+            now = datetime.now(timezone.utc)
+            task = {
+                "id": task_id,
+                "task_date": params[0],
+                "task_text": params[1],
+                "collector_account_id": params[2],
+                "pa_account_id": params[3],
+                "is_complete": False,
+                "created_at": now,
+                "updated_at": now,
+            }
+            self.tasks[task_id] = task
+            self.result = self._task_tuple(task)
+        elif normalized_query.startswith("select id, task_date, task_text, is_complete"):
+            start, end, owner_id = params
+            owner_column = (
+                "collector_account_id"
+                if "collector_account_id = %s" in normalized_query
+                else "pa_account_id"
+            )
+            matching = [
+                task for task in self.tasks.values()
+                if start <= task["task_date"] <= end
+                and task[owner_column] == owner_id
+            ]
+            matching.sort(key=lambda task: (task["task_date"], task["is_complete"], task["id"]))
+            self.results = [self._task_tuple(task) for task in matching]
+        elif normalized_query.startswith("update collector_tasks"):
+            assignments = normalized_query.split(" set ", 1)[1].split(" where ", 1)[0]
+            task_id, owner_id = params[-2:]
+            owner_column = (
+                "collector_account_id"
+                if "collector_account_id = %s" in normalized_query
+                else "pa_account_id"
+            )
+            task = self.tasks.get(task_id)
+            if task and task[owner_column] == owner_id:
+                value_index = 0
+                for assignment in assignments.split(", "):
+                    column = assignment.split(" = ", 1)[0]
+                    if column == "updated_at":
+                        task[column] = datetime.now(timezone.utc)
+                    else:
+                        task[column] = params[value_index]
+                        value_index += 1
+                self.result = self._task_tuple(task)
+        elif normalized_query.startswith("delete from collector_tasks"):
+            task_id, pa_id = params
+            task = self.tasks.get(task_id)
+            if task and task["pa_account_id"] == pa_id:
+                del self.tasks[task_id]
+                self.result = (task_id,)
+        elif normalized_query.startswith("insert into meeting_minutes"):
+            minutes_id = self.next_minutes_id
+            self.next_minutes_id += 1
+            record = {
+                "id": minutes_id,
+                "meeting_date": params[0],
+                "department": params[1],
+                "information": params[2],
+                "chunks": getattr(params[3], "obj", params[3]),
+                "collector_account_id": params[4],
+                "pa_account_id": params[5],
+            }
+            self.minutes[minutes_id] = record
+            self.result = (minutes_id,)
+        elif normalized_query.startswith("select meeting_date, department, chunks"):
+            collector_id, meeting_date = params
+            self.results = [
+                (record["meeting_date"], record["department"], record["chunks"])
+                for record in self.minutes.values()
+                if record["collector_account_id"] == collector_id
+                and record["meeting_date"] == meeting_date
+            ]
+        return self
+
+    def fetchone(self):
+        return self.result
+
+    def fetchall(self):
+        return self.results
+
+    @staticmethod
+    def _task_tuple(task):
+        return tuple(
+            task[key]
+            for key in ("id", "task_date", "task_text", "is_complete", "created_at", "updated_at")
+        )
+
+
 class WebsiteAuthenticationTests(unittest.TestCase):
+    def setUp(self):
+        database_url = patch.object(web_app, "DATABASE_URL", "")
+        database_url.start()
+        self.addCleanup(database_url.stop)
+
     def test_session_token_expires_and_rejects_tampering(self):
         token = web_app.create_session_token(now=1_000)
 
@@ -31,7 +153,480 @@ class WebsiteAuthenticationTests(unittest.TestCase):
         self.assertEqual(status, "401 Unauthorized")
         self.assertIn("Sign in", json.loads(body)["error"])
 
-    def test_login_sets_http_only_same_site_cookie(self):
+    def test_assistant_evaluation_metrics_are_scoped_to_collector_accounts(self):
+        collector_cookie = web_app._session_cookie(
+            {"wsgi.url_scheme": "http"}, "collector", 18
+        ).split(";", 1)[0]
+        pa_cookie = web_app._session_cookie(
+            {"wsgi.url_scheme": "http"}, "pa", 41
+        ).split(";", 1)[0]
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            web_app, "DATABASE_PATH", Path(temp_dir) / "evaluations.sqlite3"
+        ):
+            status, _, body = self._request(
+                "/api/assistant/evaluations", cookie=collector_cookie
+            )
+            pa_status, _, pa_body = self._request(
+                "/api/assistant/evaluations", cookie=pa_cookie
+            )
+
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(json.loads(body)["evaluatedAnswers"], 0)
+        self.assertEqual(pa_status, "403 Forbidden")
+        self.assertIn("Collector accounts only", json.loads(pa_body)["error"])
+
+    def test_chat_api_passes_authenticated_collector_id_to_evaluation_flow(self):
+        collector_cookie = web_app._session_cookie(
+            {"wsgi.url_scheme": "http"}, "collector", 18
+        ).split(";", 1)[0]
+        with patch.object(web_app, "_chat_response", return_value={"answer": "ok"}) as chat:
+            status, _, body = self._request(
+                "/api/chat",
+                method="POST",
+                payload={"question": "What happened?"},
+                cookie=collector_cookie,
+            )
+
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(json.loads(body), {"answer": "ok"})
+        chat.assert_called_once_with({"question": "What happened?"}, collector_id=18)
+
+    def test_map_district_counts_and_incident_list_use_the_seven_day_window(self):
+        now = datetime.now(timezone.utc)
+        published_after, _ = incident_dashboard.current_and_previous_day_window(now)
+        records = [
+            ("madurai-today", "Madurai report from today", now - timedelta(seconds=1)),
+            ("madurai-yesterday", "Madurai report from yesterday", published_after + timedelta(seconds=1)),
+            ("madurai-old", "Madurai older report", published_after - timedelta(seconds=1)),
+        ]
+        cookie = web_app._session_cookie(
+            {"wsgi.url_scheme": "http"}, "collector", 18
+        ).split(";", 1)[0]
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            web_app, "DATABASE_PATH", Path(temp_dir) / "incidents.sqlite3"
+        ):
+            incident_dashboard.initialize_database(str(web_app.DATABASE_PATH))
+            timestamp = now.isoformat(timespec="seconds")
+            connection = incident_dashboard.connect_database(str(web_app.DATABASE_PATH))
+            try:
+                connection.executemany(
+                    """
+                    INSERT INTO incidents
+                        (id, title, district, category, description, status, severity,
+                         is_verified, published_at, first_seen_at, last_seen_at)
+                    VALUES (?, ?, 'Madurai', 'flood_rain', '', NULL, NULL, 0, ?, ?, ?)
+                    """,
+                    [
+                        (incident_id, title, published_at.isoformat(timespec="seconds"), timestamp, timestamp)
+                        for incident_id, title, published_at in records
+                    ],
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            status, _, body = self._request("/api/districts", cookie=cookie)
+            self.assertEqual(status, "200 OK")
+            districts = {
+                item["name"]: item["reported_incidents"]
+                for item in json.loads(body)["districts"]
+            }
+            self.assertEqual(districts["Madurai"], 3)
+
+            status, _, body = self._request(
+                "/api/incidents",
+                cookie=cookie,
+                query_string="district=Madurai&period=7d",
+            )
+            self.assertEqual(status, "200 OK")
+            self.assertEqual(len(json.loads(body)["incidents"]), 3)
+
+            status, _, body = self._request(
+                "/api/incidents",
+                cookie=cookie,
+                query_string="district=Madurai&period=2d",
+            )
+            self.assertEqual(status, "200 OK")
+            self.assertEqual(len(json.loads(body)["incidents"]), 2)
+
+            status, _, body = self._request(
+                "/api/incidents",
+                cookie=cookie,
+                query_string="district=Madurai",
+            )
+            self.assertEqual(status, "200 OK")
+            self.assertEqual(len(json.loads(body)["incidents"]), 3)
+
+    def test_google_news_queries_cover_eleven_categories_in_both_editions(self):
+        self.assertEqual(len(web_app.GOOGLE_NEWS_CATEGORY_SEARCHES), 11)
+        for category in web_app.GOOGLE_NEWS_CATEGORY_SEARCHES:
+            english = urlsplit(web_app._google_news_feed_url(category, "en"))
+            tamil = urlsplit(web_app._google_news_feed_url(category, "ta"))
+            english_query = parse_qs(english.query)
+            tamil_query = parse_qs(tamil.query)
+            self.assertEqual(english.hostname, "news.google.com")
+            self.assertIn("when:7d", english_query["q"][0])
+            self.assertEqual(english_query["hl"], ["en-IN"])
+            self.assertEqual(english_query["ceid"], ["IN:en"])
+            self.assertIn("when:7d", tamil_query["q"][0])
+            self.assertEqual(tamil_query["hl"], ["ta"])
+            self.assertEqual(tamil_query["ceid"], ["IN:ta"])
+
+    def test_google_news_request_retries_rate_limit_responses(self):
+        response = SimpleNamespace(content=b"<rss/>")
+        rate_limited = web_app.requests.HTTPError("rate limited")
+        rate_limited.response = SimpleNamespace(
+            status_code=429, headers={"Retry-After": "0"}
+        )
+        with patch.object(
+            web_app, "_GOOGLE_NEWS_MIN_INTERVAL_SECONDS", 0
+        ), patch.object(
+            web_app, "_GOOGLE_NEWS_LAST_REQUEST", 0.0
+        ), patch.object(
+            web_app, "_approved_request", side_effect=[rate_limited, response]
+        ) as approved_request, patch.object(web_app.time, "sleep"):
+            result = web_app._google_news_request("https://news.google.com/rss/search")
+
+        self.assertIs(result, response)
+        self.assertEqual(approved_request.call_count, 2)
+
+    def test_google_news_location_normalizer_covers_city_aliases_and_all_districts(self):
+        self.assertEqual(web_app._google_news_location("Fire in Pollachi", "")[0], "Coimbatore")
+        self.assertEqual(web_app._google_news_location("Flooding in Trichy", "")[0], "Tiruchirappalli")
+        self.assertEqual(web_app._google_news_location("Heavy rain in Ooty", "")[0], "Nilgiris")
+        self.assertEqual(
+            web_app._google_news_location("Heavy rain in Udhagamandalam", ""),
+            ("Nilgiris", "Ooty"),
+        )
+        self.assertEqual(len(web_app.DISTRICTS), 38)
+
+        payload = {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"dtname": name},
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [[[78, 10], [78.1, 10], [78.1, 10.1], [78, 10]]],
+                    },
+                }
+                for name in web_app.DISTRICTS
+            ],
+        }
+        features, _ = incident_dashboard.validate_boundary_geojson(
+            payload, web_app.DISTRICTS
+        )
+        self.assertEqual(
+            {feature["properties"]["district"] for feature in features},
+            set(web_app.DISTRICTS),
+        )
+
+    def test_google_news_parser_filters_old_reports_and_extracts_town_aliases(self):
+        feed = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss><channel>
+          <item><title>Road accident near Pollachi - The Hindu</title>
+            <description>Several people were injured near Pollachi.</description>
+            <link>https://news.google.com/rss/articles/pollachi-1</link>
+            <pubDate>Wed, 25 Nov 2026 10:00:00 GMT</pubDate>
+            <source url="https://thehindu.com">The Hindu</source>
+          </item>
+          <item><title>திருச்சியில் சாலை விபத்து</title>
+            <description>திருச்சி பகுதியில் விபத்து ஏற்பட்டது.</description>
+            <link>https://news.google.com/rss/articles/trichy-1</link>
+            <pubDate>Wed, 25 Nov 2026 10:30:00 GMT</pubDate>
+            <source url="https://dinamalar.com">Dinamalar</source>
+          </item>
+          <item><title>Old fire report in Ooty</title>
+            <link>https://news.google.com/rss/articles/ooty-old</link>
+            <pubDate>Tue, 17 Nov 2026 10:00:00 GMT</pubDate>
+          </item>
+        </channel></rss>"""
+        now = datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)
+
+        records = web_app._google_news_records_from_xml(
+            feed.encode("utf-8"), "road_accident", now
+        )
+
+        self.assertEqual(len(records), 2)
+        self.assertEqual(
+            {(record["district"], record["place_name"]) for record in records},
+            {("Coimbatore", "Pollachi"), ("Tiruchirappalli", "Trichy")},
+        )
+        self.assertEqual(records[0]["source"], "The Hindu")
+
+    def test_google_news_parser_excludes_forecasts_and_non_incident_category_matches(self):
+        now = datetime.now(timezone.utc)
+        published = now.strftime("%a, %d %b %Y %H:%M:%S GMT")
+        feed = f"""<rss><channel>
+          <item><title>Heavy rain alert for Ooty tomorrow</title>
+            <link>https://news.google.com/rss/articles/forecast</link>
+            <pubDate>{published}</pubDate>
+          </item>
+          <item><title>IMD update: Heavy rain for Chennai for two days</title>
+            <link>https://news.google.com/rss/articles/imd-update</link>
+            <pubDate>{published}</pubDate>
+          </item>
+          <item><title>Cyclone Akvan shifts course, heavy rain likely in Chennai</title>
+            <link>https://news.google.com/rss/articles/rain-likely</link>
+            <pubDate>{published}</pubDate>
+          </item>
+          <item><title>Tiruvannamalai Maha Deepam in a flood of devotees</title>
+            <link>https://news.google.com/rss/articles/deepam</link>
+            <pubDate>{published}</pubDate>
+          </item>
+          <item><title>தமிழ்நாட்டில் இன்று மின்தடை: கோவை மாவட்டங்களின் முழு லிஸ்ட்</title>
+            <link>https://news.google.com/rss/articles/power-cut-list</link>
+            <pubDate>{published}</pubDate>
+          </item>
+          <item><title>Hospital inaugurates a new ward in Chennai</title>
+            <link>https://news.google.com/rss/articles/hospital-opening</link>
+            <pubDate>{published}</pubDate>
+          </item>
+        </channel></rss>"""
+
+        self.assertEqual(
+            web_app._google_news_records_from_xml(
+                feed.encode("utf-8"), "flood_rain", now
+            ),
+            [],
+        )
+        self.assertEqual(
+            web_app._google_news_records_from_xml(
+                feed.encode("utf-8"), "health", now
+            ),
+            [],
+        )
+        self.assertEqual(
+            web_app._google_news_records_from_xml(
+                feed.encode("utf-8"), "cyclone", now
+            ),
+            [],
+        )
+        self.assertEqual(
+            web_app._google_news_records_from_xml(
+                feed.encode("utf-8"), "infrastructure", now
+            ),
+            [],
+        )
+
+    def test_google_news_deduplication_is_same_day_place_and_category_aware(self):
+        records = [
+            {
+                "district": "Nilgiris",
+                "category": "road_accident",
+                "place_name": "Ooty",
+                "title": "Three killed as minibus plunges into gorge near Ooty",
+                "published_at": "2026-11-25T05:30:00+00:00",
+                "url": "https://news.google.com/rss/articles/ooty-1",
+            },
+            {
+                "district": "Nilgiris",
+                "category": "road_accident",
+                "place_name": "Ooty",
+                "title": "ஊட்டியில் விபத்தில் மூவர் உயிரிழப்பு",
+                "published_at": "2026-11-25T06:00:00+00:00",
+                "url": "https://news.google.com/rss/articles/ooty-2",
+            },
+            {
+                "district": "Nilgiris",
+                "category": "road_accident",
+                "place_name": "Ooty",
+                "title": "Minibus crash near Ooty leaves three dead",
+                "published_at": "2026-11-26T02:00:00+00:00",
+                "url": "https://news.google.com/rss/articles/ooty-3",
+            },
+            {
+                "district": "Tiruchirappalli",
+                "category": "road_accident",
+                "place_name": "Trichy",
+                "title": "Bus crash near Trichy leaves three injured",
+                "published_at": "2026-11-25T05:30:00+00:00",
+                "url": "https://news.google.com/rss/articles/trichy-1",
+            },
+            {
+                "district": "Tiruchirappalli",
+                "category": "road_accident",
+                "place_name": "Tiruchirappalli",
+                "title": "திருச்சியில் பேருந்து விபத்தில் மூவர் காயம்",
+                "published_at": "2026-11-25T06:00:00+00:00",
+                "url": "https://news.google.com/rss/articles/trichy-2",
+            },
+        ]
+
+        unique = web_app._deduplicate_google_news_records(records)
+
+        self.assertEqual(len(unique), 3)
+
+    def test_google_news_deduplicates_same_day_reports_with_shared_event_details(self):
+        records = [
+            {
+                "district": "Kallakurichi",
+                "category": "crime_law",
+                "place_name": "Kallakurichi",
+                "title": (
+                    "Udhayanidhi Stalin submits petition to Tamil Nadu DGP "
+                    "demanding arrest of Kallakurichi and Thuraiyur TVK MLAs"
+                ),
+                "published_at": "2026-11-25T05:30:00+00:00",
+                "url": "https://news.google.com/rss/articles/kallakurichi-1",
+            },
+            {
+                "district": "Kallakurichi",
+                "category": "crime_law",
+                "place_name": "Kallakurichi",
+                "title": (
+                    "JUSTNOW | \"கள்ளக்குறிச்சி TVK MLA-வை கைது செய்ய தேவையில்லை\" "
+                    "- கார்த்தி சிதம்பரம்"
+                ),
+                "published_at": "2026-11-25T06:00:00+00:00",
+                "url": "https://news.google.com/rss/articles/kallakurichi-2",
+            },
+            {
+                "district": "Kallakurichi",
+                "category": "crime_law",
+                "place_name": "Kallakurichi",
+                "title": "Theft reported at a shop in Kallakurichi",
+                "published_at": "2026-11-25T07:00:00+00:00",
+                "url": "https://news.google.com/rss/articles/kallakurichi-3",
+            },
+        ]
+
+        unique = web_app._deduplicate_google_news_records(records)
+
+        self.assertEqual(len(unique), 2)
+
+    def test_google_news_refresh_queries_both_languages_and_replaces_map_snapshot(self):
+        now = datetime.now(timezone.utc)
+        published = now.strftime("%a, %d %b %Y %H:%M:%S GMT")
+        feed = f"""<?xml version="1.0" encoding="UTF-8"?>
+        <rss><channel><item>
+          <title>Flooding reported near Pollachi</title>
+          <description>Flooding was reported near Pollachi in Coimbatore district.</description>
+          <link>https://news.google.com/rss/articles/live-pollachi</link>
+          <pubDate>{published}</pubDate>
+          <source url="https://news.example">Example News</source>
+        </item></channel></rss>""".encode("utf-8")
+        response = SimpleNamespace(content=feed)
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            web_app, "DATABASE_PATH", Path(temp_dir) / "incidents.sqlite3"
+        ), patch.object(
+            web_app, "_approved_request", return_value=response
+        ) as approved_request, patch.object(
+            web_app, "_geocode_google_news_place", return_value=(10.658, 76.934, None)
+        ) as geocode, patch.object(
+            web_app, "_GOOGLE_NEWS_MIN_INTERVAL_SECONDS", 0
+        ):
+            result = web_app._refresh_google_news_incidents()
+
+            self.assertEqual(approved_request.call_count, 22)
+            self.assertEqual(geocode.call_count, 1)
+            self.assertEqual(result["refresh"]["feedsQueried"], 22)
+            self.assertEqual(result["refresh"]["recordsSeen"], 2)
+            self.assertEqual(result["refresh"]["uniqueIncidents"], 1)
+            coimbatore = result["districts"]["Coimbatore"]
+            self.assertEqual(coimbatore["dominantCategory"], "flood_rain")
+            self.assertEqual(coimbatore["totalCount"], 1)
+            self.assertEqual(coimbatore["incidents"][0]["placeName"], "Pollachi")
+
+    def test_daily_refresh_is_scheduled_for_630_am_ist(self):
+        before_refresh = datetime(2026, 11, 25, 0, 59, tzinfo=timezone.utc)
+        at_refresh = datetime(2026, 11, 25, 1, 0, tzinfo=timezone.utc)
+
+        self.assertEqual(
+            web_app._next_incident_refresh(before_refresh).isoformat(),
+            "2026-11-25T06:30:00+05:30",
+        )
+        self.assertEqual(
+            web_app._next_incident_refresh(at_refresh).isoformat(),
+            "2026-11-26T06:30:00+05:30",
+        )
+
+    def test_nominatim_results_are_persistently_cached(self):
+        response = SimpleNamespace(
+            json=lambda: [{"lat": "10.658", "lon": "76.934"}]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            web_app, "DATABASE_PATH", Path(temp_dir) / "incidents.sqlite3"
+        ), patch.object(
+            web_app, "_approved_request", return_value=response
+        ) as approved_request, patch.object(web_app, "_NOMINATIM_LAST_REQUEST", 0.0):
+            incident_dashboard.initialize_database(str(web_app.DATABASE_PATH))
+            first = web_app._geocode_google_news_place("Coimbatore", "Pollachi")
+            second = web_app._geocode_google_news_place("Coimbatore", "Pollachi")
+
+            self.assertEqual(first, (10.658, 76.934, None))
+            self.assertEqual(second, first)
+            approved_request.assert_called_once()
+            self.assertIn("nominatim.openstreetmap.org/search", approved_request.call_args.args[1])
+
+    def test_get_incidents_returns_all_38_canonical_districts(self):
+        cookie = web_app._session_cookie(
+            {"wsgi.url_scheme": "http"}, "collector", 18
+        ).split(";", 1)[0]
+        now = datetime.now(timezone.utc)
+        timestamp = now.isoformat(timespec="seconds")
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            web_app, "DATABASE_PATH", Path(temp_dir) / "incidents.sqlite3"
+        ):
+            incident_dashboard.initialize_database(str(web_app.DATABASE_PATH))
+            connection = incident_dashboard.connect_database(str(web_app.DATABASE_PATH))
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO map_incidents
+                        (id, district, title, category, place_name, lat, lon, source,
+                         published_at, url)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "map-incident-1", "Coimbatore", "Road accident in Pollachi",
+                        "road_accident", "Pollachi", 10.658, 76.934, "The Hindu",
+                        timestamp, "https://news.google.com/rss/articles/pollachi-1",
+                    ),
+                )
+                connection.execute(
+                    "INSERT INTO map_refresh_state (key, value) VALUES ('last_updated', ?)",
+                    (timestamp,),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            status, _, body = self._request("/api/incidents", cookie=cookie)
+
+        self.assertEqual(status, "200 OK")
+        result = json.loads(body)
+        self.assertEqual(set(result["districts"]), set(web_app.DISTRICTS))
+        coimbatore = result["districts"]["Coimbatore"]
+        self.assertEqual(coimbatore["dominantCategory"], "road_accident")
+        self.assertEqual(coimbatore["totalCount"], 1)
+        self.assertEqual(coimbatore["lastUpdated"], timestamp)
+        self.assertEqual(
+            set(coimbatore["incidents"][0]),
+            {"title", "category", "placeName", "lat", "lon", "source", "publishedAt", "url"},
+        )
+
+    def test_post_incident_refresh_returns_updated_map(self):
+        cookie = web_app._session_cookie(
+            {"wsgi.url_scheme": "http"}, "collector", 18
+        ).split(";", 1)[0]
+        fresh_map = {"districts": {"Madurai": {"totalCount": 2}}, "lastUpdated": "now"}
+        with patch.object(
+            web_app, "_refresh_google_news_incidents", return_value=fresh_map
+        ) as refresh:
+            status, _, body = self._request(
+                "/api/incidents/refresh", method="POST", payload={}, cookie=cookie
+            )
+
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(json.loads(body), fresh_map)
+        refresh.assert_called_once_with()
+
+    def test_shared_login_credentials_cannot_bypass_database_accounts(self):
         with patch.dict(os.environ, {"WEB_USERNAME": "officer", "WEB_PASSWORD": "long-test-password"}):
             status, headers, body = self._request(
                 "/api/login",
@@ -39,14 +634,11 @@ class WebsiteAuthenticationTests(unittest.TestCase):
                 payload={"username": "officer", "password": "long-test-password"},
             )
 
-        self.assertEqual(status, "200 OK")
-        self.assertTrue(json.loads(body)["authenticated"])
-        cookie = dict(headers)["Set-Cookie"]
-        self.assertIn("HttpOnly", cookie)
-        self.assertIn("SameSite=Strict", cookie)
-        self.assertTrue(web_app.is_valid_session(cookie.split(";", 1)[0].split("=", 1)[1]))
+        self.assertEqual(status, "503 Service Unavailable")
+        self.assertIn("DATABASE_URL", json.loads(body)["error"])
+        self.assertNotIn("Set-Cookie", dict(headers))
 
-    def test_login_requires_configured_credentials(self):
+    def test_login_requires_postgresql(self):
         with patch.dict(os.environ, {}, clear=True):
             status, _, body = self._request(
                 "/api/login",
@@ -55,7 +647,467 @@ class WebsiteAuthenticationTests(unittest.TestCase):
             )
 
         self.assertEqual(status, "503 Service Unavailable")
-        self.assertIn("PA credentials", json.loads(body)["error"])
+        self.assertIn("DATABASE_URL", json.loads(body)["error"])
+
+    def test_collector_can_register_sign_in_and_load_personal_profile(self):
+        database = {"row": None}
+
+        class FakeConnection:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def execute(self, query, params=None):
+                normalized_query = " ".join(query.split()).upper()
+                if normalized_query.startswith("INSERT INTO COLLECTOR_ACCOUNTS"):
+                    database["row"] = (7, *params)
+                    self.result = database["row"][:5]
+                elif normalized_query.startswith("SELECT"):
+                    self.result = database["row"]
+                    if "WHERE ID = %S" in normalized_query:
+                        self.result = self.result[:5] if self.result else None
+                return self
+
+            def fetchone(self):
+                return self.result
+
+        connection = FakeConnection()
+        registration = {
+            "full_name": "  Nila Collector  ",
+            "email": "NILA@example.com",
+            "phone": "+91 98765 43210",
+            "city": "Madurai",
+            "password": "a-secure-test-password",
+            "password_confirmation": "a-secure-test-password",
+        }
+        with patch.object(web_app, "DATABASE_URL", "postgresql://test/db"), patch.object(
+            web_app, "_COLLECTOR_SCHEMA_URL", None
+        ), patch("web_app._migrate_legacy_tasks"), patch(
+            "web_app.psycopg.connect", return_value=connection
+        ):
+            status, headers, body = self._request(
+                "/api/register", method="POST", payload=registration
+            )
+            response = json.loads(body)
+            self.assertEqual(status, "201 Created")
+            self.assertEqual(response["collector_profile"]["full_name"], "Nila Collector")
+            self.assertEqual(response["collector_profile"]["email"], "nila@example.com")
+            self.assertTrue(
+                web_app._verify_collector_password(
+                    registration["password"], database["row"][5]
+                )
+            )
+            self.assertNotEqual(database["row"][5], registration["password"])
+
+            cookie = dict(headers)["Set-Cookie"].split(";", 1)[0]
+            status, _, body = self._request("/api/session", cookie=cookie)
+            self.assertEqual(status, "200 OK")
+            self.assertEqual(json.loads(body)["collector_profile"]["city"], "Madurai")
+
+            status, _, body = self._request(
+                "/api/login",
+                method="POST",
+                payload={
+                    "username": "nila@example.com",
+                    "password": registration["password"],
+                },
+            )
+
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(json.loads(body)["role"], "collector")
+        self.assertEqual(json.loads(body)["collector_profile"]["full_name"], "Nila Collector")
+
+    def test_collector_registration_requires_postgresql(self):
+        registration = {
+            "full_name": "Nila Collector",
+            "email": "nila@example.com",
+            "phone": "9876543210",
+            "city": "Madurai",
+            "password": "a-secure-test-password",
+            "password_confirmation": "a-secure-test-password",
+        }
+        with patch.object(web_app, "DATABASE_URL", ""):
+            session_status, _, session_body = self._request("/api/session")
+            status, _, body = self._request(
+                "/api/register", method="POST", payload=registration
+            )
+
+        self.assertEqual(session_status, "200 OK")
+        self.assertFalse(json.loads(session_body)["collector_registration_available"])
+        self.assertIn("Madurai", json.loads(session_body)["collector_cities"])
+        self.assertEqual(status, "503 Service Unavailable")
+        self.assertIn("PostgreSQL", json.loads(body)["error"])
+
+    def test_collector_registration_rejects_invalid_password_confirmation(self):
+        registration = {
+            "full_name": "Nila Collector",
+            "email": "nila@example.com",
+            "phone": "9876543210",
+            "city": "Madurai",
+            "password": "a-secure-test-password",
+            "password_confirmation": "a-different-test-password",
+        }
+        with patch.object(web_app, "DATABASE_URL", "postgresql://test/db"), patch(
+            "web_app.psycopg.connect"
+        ) as connect:
+            status, _, body = self._request(
+                "/api/register", method="POST", payload=registration
+            )
+
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("passwords do not match", json.loads(body)["error"])
+        connect.assert_not_called()
+
+    def test_collector_registration_reports_duplicate_email(self):
+        class DuplicateEmailConnection:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def execute(self, query, _params=None):
+                if "INSERT INTO collector_accounts" in query:
+                    raise web_app.psycopg.errors.UniqueViolation("duplicate email")
+                return self
+
+        registration = {
+            "full_name": "Nila Collector",
+            "email": "nila@example.com",
+            "phone": "9876543210",
+            "city": "Madurai",
+            "password": "a-secure-test-password",
+            "password_confirmation": "a-secure-test-password",
+        }
+        with patch.object(web_app, "DATABASE_URL", "postgresql://test/db"), patch.object(
+            web_app, "_COLLECTOR_SCHEMA_URL", None
+        ), patch("web_app._migrate_legacy_tasks"), patch(
+            "web_app.psycopg.connect", return_value=DuplicateEmailConnection()
+        ):
+            status, _, body = self._request(
+                "/api/register", method="POST", payload=registration
+            )
+
+        self.assertEqual(status, "409 Conflict")
+        self.assertIn("already exists", json.loads(body)["error"])
+
+    def test_pa_request_approval_links_tasks_and_notifies_district_collector(self):
+        database = {
+            "collectors": {
+                17: {
+                    "id": 17,
+                    "full_name": "Madurai Collector",
+                    "email": "collector.madurai@example.com",
+                    "phone": "+91 98765 43210",
+                    "city": "Madurai",
+                },
+                18: {
+                    "id": 18,
+                    "full_name": "Chennai Collector",
+                    "email": "collector.chennai@example.com",
+                    "phone": "+91 97890 12345",
+                    "city": "Chennai",
+                },
+            },
+            "pa": {},
+            "next_pa_id": 41,
+            "tasks": {},
+            "next_task_id": 1,
+        }
+
+        class FakeConnection:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def execute(self, query, params=None):
+                normalized_query = " ".join(query.split()).lower()
+                params = params or ()
+                self.result = None
+                self.results = []
+                if normalized_query.startswith("insert into pa_accounts"):
+                    pa_id = database["next_pa_id"]
+                    database["next_pa_id"] += 1
+                    record = {
+                        "id": pa_id,
+                        "full_name": params[0],
+                        "email": params[1],
+                        "phone": params[2],
+                        "city": params[3],
+                        "password_hash": params[4],
+                        "status": "pending",
+                        "approved_by_collector_id": None,
+                        "created_at": datetime.now(timezone.utc),
+                    }
+                    database["pa"][pa_id] = record
+                    self.result = (
+                        pa_id,
+                        record["full_name"],
+                        record["email"],
+                        record["phone"],
+                        record["city"],
+                        record["status"],
+                        record["created_at"],
+                    )
+                elif normalized_query.startswith(
+                    "select count(*) from collector_accounts where city"
+                ):
+                    self.result = (sum(
+                        row["city"] == params[0]
+                        for row in database["collectors"].values()
+                    ),)
+                elif normalized_query.startswith(
+                    "select id, full_name, email, phone, city from collector_accounts"
+                ):
+                    record = database["collectors"].get(params[0])
+                    self.result = (
+                        tuple(record[key] for key in ("id", "full_name", "email", "phone", "city"))
+                        if record else None
+                    )
+                elif normalized_query.startswith(
+                    "select id, full_name, email, phone, city, password_hash"
+                ) and "from pa_accounts" in normalized_query:
+                    record = next(
+                        (row for row in database["pa"].values() if row["email"] == params[0]),
+                        None,
+                    )
+                    self.result = (
+                        tuple(record[key] for key in (
+                            "id", "full_name", "email", "phone", "city",
+                            "password_hash", "status", "approved_by_collector_id",
+                        ))
+                        if record else None
+                    )
+                elif normalized_query.startswith("select id, full_name, email, phone, city, approved_by_collector_id"):
+                    record = database["pa"].get(params[0])
+                    if record and record["status"] == "approved":
+                        self.result = tuple(record[key] for key in (
+                            "id", "full_name", "email", "phone", "city",
+                            "approved_by_collector_id",
+                        ))
+                elif normalized_query.startswith("select id, full_name, email, phone, city, created_at"):
+                    self.results = [
+                        tuple(record[key] for key in (
+                            "id", "full_name", "email", "phone", "city", "created_at",
+                        ))
+                        for record in database["pa"].values()
+                        if record["city"] == params[0] and record["status"] == "pending"
+                    ]
+                elif normalized_query.startswith("update pa_accounts"):
+                    decision, collector_id, pa_id, city = params
+                    record = database["pa"].get(pa_id)
+                    if record and record["city"] == city and record["status"] == "pending":
+                        record["status"] = decision
+                        record["approved_by_collector_id"] = collector_id
+                        self.result = (
+                            record["id"],
+                            record["full_name"],
+                            record["city"],
+                            record["status"],
+                        )
+                elif normalized_query.startswith("select city, status from pa_accounts"):
+                    record = database["pa"].get(params[0])
+                    self.result = (record["city"], record["status"]) if record else None
+                elif normalized_query.startswith("insert into collector_tasks"):
+                    task_id = database["next_task_id"]
+                    database["next_task_id"] += 1
+                    now = datetime.now(timezone.utc)
+                    task = {
+                        "id": task_id,
+                        "task_date": params[0],
+                        "task_text": params[1],
+                        "collector_account_id": params[2],
+                        "pa_account_id": params[3],
+                        "is_complete": False,
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                    database["tasks"][task_id] = task
+                    self.result = (
+                        task_id,
+                        task["task_date"],
+                        task["task_text"],
+                        task["is_complete"],
+                        task["created_at"],
+                        task["updated_at"],
+                    )
+                elif normalized_query.startswith(
+                    "select id, task_date, task_text, is_complete"
+                ):
+                    start, end, owner_id = params
+                    owner_column = (
+                        "collector_account_id"
+                        if "collector_account_id = %s" in normalized_query
+                        else "pa_account_id"
+                    )
+                    self.results = [
+                        (
+                            task["id"],
+                            task["task_date"],
+                            task["task_text"],
+                            task["is_complete"],
+                            task["created_at"],
+                            task["updated_at"],
+                        )
+                        for task in database["tasks"].values()
+                        if start <= task["task_date"] <= end
+                        and task[owner_column] == owner_id
+                    ]
+                return self
+
+            def fetchone(self):
+                return self.result
+
+            def fetchall(self):
+                return self.results
+
+        connection = FakeConnection()
+        credentials = {
+            "WEB_USERNAME": "",
+            "WEB_PASSWORD": "",
+            "PA_USERNAME": "",
+            "PA_PASSWORD": "",
+        }
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            web_app, "DATABASE_URL", "postgresql://test/db"
+        ), patch.object(
+            web_app, "_COLLECTOR_SCHEMA_URL", None
+        ), patch.object(
+            web_app, "DATABASE_PATH", Path(temp_dir) / "tasks.sqlite3"
+        ), patch.dict(os.environ, credentials), patch(
+            "web_app.psycopg.connect", return_value=connection
+        ), patch(
+            "web_app.requests.post"
+        ) as external_message:
+            status, headers, body = self._request(
+                "/api/register-pa",
+                method="POST",
+                payload={
+                    "full_name": "Priya PA",
+                    "email": "priya.pa@example.com",
+                    "phone": "+91 91234 56789",
+                    "city": "Madurai",
+                    "password": "a-secure-pa-test-password",
+                    "password_confirmation": "a-secure-pa-test-password",
+                },
+            )
+            result = json.loads(body)
+            self.assertEqual(status, "201 Created")
+            self.assertEqual(result["request"]["status"], "pending")
+            self.assertIn("in-app approval inbox", result["message"])
+            self.assertNotIn("Set-Cookie", dict(headers))
+
+            status, _, body = self._request(
+                "/api/login",
+                method="POST",
+                payload={
+                    "username": "priya.pa@example.com",
+                    "password": "a-secure-pa-test-password",
+                },
+            )
+            self.assertEqual(status, "403 Forbidden")
+            self.assertIn("awaiting Collector approval", json.loads(body)["error"])
+
+            madurai_cookie = web_app._session_cookie(
+                {"wsgi.url_scheme": "http"}, "collector", 17
+            ).split(";", 1)[0]
+            chennai_cookie = web_app._session_cookie(
+                {"wsgi.url_scheme": "http"}, "collector", 18
+            ).split(";", 1)[0]
+            status, _, body = self._request(
+                "/api/pa-requests", cookie=madurai_cookie
+            )
+            self.assertEqual(status, "200 OK")
+            self.assertEqual(len(json.loads(body)["requests"]), 1)
+
+            status, _, body = self._request(
+                "/api/pa-requests/41",
+                method="PATCH",
+                payload={"decision": "approved"},
+                cookie=chennai_cookie,
+            )
+            self.assertEqual(status, "403 Forbidden")
+
+            status, _, body = self._request(
+                "/api/pa-requests/41",
+                method="PATCH",
+                payload={"decision": "approved"},
+                cookie=madurai_cookie,
+            )
+            self.assertEqual(status, "200 OK")
+            self.assertEqual(json.loads(body)["request"]["status"], "approved")
+
+            status, headers, body = self._request(
+                "/api/login",
+                method="POST",
+                payload={
+                    "username": "priya.pa@example.com",
+                    "password": "a-secure-pa-test-password",
+                },
+            )
+            self.assertEqual(status, "200 OK")
+            self.assertEqual(json.loads(body)["role"], "pa")
+            pa_cookie = dict(headers)["Set-Cookie"].split(";", 1)[0]
+            status, _, body = self._request("/api/session", cookie=pa_cookie)
+            self.assertEqual(status, "200 OK")
+            self.assertEqual(json.loads(body)["pa_profile"]["city"], "Madurai")
+            status, _, body = self._request(
+                "/api/tasks",
+                method="POST",
+                payload={
+                    "task_date": web_app._today().isoformat(),
+                    "task_text": "Review Madurai flood response",
+                },
+                cookie=pa_cookie,
+            )
+            self.assertEqual(status, "201 Created")
+
+            status, _, body = self._request("/api/tasks", cookie=madurai_cookie)
+            self.assertEqual(status, "200 OK")
+            self.assertEqual(
+                json.loads(body)["tasks"][0]["task_text"],
+                "Review Madurai flood response",
+            )
+            status, _, body = self._request("/api/tasks", cookie=chennai_cookie)
+            self.assertEqual(status, "200 OK")
+            self.assertEqual(json.loads(body)["tasks"], [])
+
+            status, _, body = self._request(
+                "/api/register-pa",
+                method="POST",
+                payload={
+                    "full_name": "Anu PA",
+                    "email": "anu.pa@example.com",
+                    "phone": "+91 92345 67890",
+                    "city": "Chennai",
+                    "password": "another-secure-pa-password",
+                    "password_confirmation": "another-secure-pa-password",
+                },
+            )
+            self.assertEqual(status, "201 Created")
+            status, _, body = self._request(
+                "/api/pa-requests/42",
+                method="PATCH",
+                payload={"decision": "rejected"},
+                cookie=chennai_cookie,
+            )
+            self.assertEqual(status, "200 OK")
+            self.assertEqual(json.loads(body)["request"]["status"], "rejected")
+            status, _, body = self._request(
+                "/api/login",
+                method="POST",
+                payload={
+                    "username": "anu.pa@example.com",
+                    "password": "another-secure-pa-password",
+                },
+            )
+            self.assertEqual(status, "403 Forbidden")
+            self.assertIn("not approved", json.loads(body)["error"])
+            external_message.assert_not_called()
 
     def test_pa_login_receives_pa_role(self):
         credentials = {
@@ -71,33 +1123,53 @@ class WebsiteAuthenticationTests(unittest.TestCase):
                 payload={"username": "assistant", "password": "pa-test-password"},
             )
 
-        self.assertEqual(status, "200 OK")
-        self.assertEqual(json.loads(body)["role"], "pa")
-        cookie = dict(headers)["Set-Cookie"].split(";", 1)[0].split("=", 1)[1]
-        self.assertEqual(web_app._session_role(cookie), "pa")
-        status, _, body = self._request("/api/session", cookie=f"{web_app.COOKIE_NAME}={cookie}")
-        self.assertEqual(status, "200 OK")
-        self.assertEqual(json.loads(body)["role"], "pa")
-        self.assertTrue(json.loads(body)["authenticated"])
+        self.assertEqual(status, "503 Service Unavailable")
+        self.assertIn("DATABASE_URL", json.loads(body)["error"])
+        self.assertNotIn("Set-Cookie", dict(headers))
 
     def test_pa_tasks_persist_and_collector_can_only_mark_complete(self):
-        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
-            web_app, "DATABASE_PATH", Path(temp_dir) / "tasks.sqlite3"
-        ):
-            task_date = web_app._today().isoformat()
-            pa_cookie = f"{web_app.COOKIE_NAME}={web_app.create_session_token(role='pa')}"
-            collector_cookie = (
-                f"{web_app.COOKIE_NAME}={web_app.create_session_token(role='collector')}"
-            )
+        connection = FakeWorkspaceConnection()
+        collector_profile = {
+            "id": 17,
+            "full_name": "Madurai Collector",
+            "email": "collector.madurai@example.com",
+            "phone": "+91 98765 43210",
+            "city": "Madurai",
+        }
+        pa_profile = {
+            "id": 41,
+            "full_name": "Madurai PA",
+            "email": "pa.madurai@example.com",
+            "phone": "+91 91234 56789",
+            "city": "Madurai",
+            "approved_by_collector_id": 17,
+        }
+        pa_cookie = web_app._session_cookie({"wsgi.url_scheme": "http"}, "pa", 41).split(";", 1)[0]
+        collector_cookie = web_app._session_cookie(
+            {"wsgi.url_scheme": "http"}, "collector", 17
+        ).split(";", 1)[0]
 
+        with patch.object(web_app, "DATABASE_URL", "postgresql://test/db"), patch.object(
+            web_app, "_COLLECTOR_SCHEMA_URL", "postgresql://test/db"
+        ), patch("web_app.psycopg.connect", return_value=connection), patch.object(
+            web_app, "_get_collector_profile", return_value=collector_profile
+        ), patch.object(
+            web_app, "_get_pa_profile", return_value=pa_profile
+        ):
             status, _, body = self._request(
                 "/api/tasks",
                 method="POST",
-                payload={"task_date": task_date, "task_text": "Review district report"},
+                payload={
+                    "task_date": web_app._today().isoformat(),
+                    "task_text": "Review district report",
+                },
                 cookie=pa_cookie,
             )
             task = json.loads(body)["task"]
             self.assertEqual(status, "201 Created")
+            stored_task = connection.tasks[task["id"]]
+            self.assertEqual(stored_task["collector_account_id"], 17)
+            self.assertEqual(stored_task["pa_account_id"], 41)
 
             status, _, body = self._request("/api/tasks", cookie=collector_cookie)
             self.assertEqual(status, "200 OK")
@@ -136,11 +1208,597 @@ class WebsiteAuthenticationTests(unittest.TestCase):
             )
             self.assertEqual(status, "403 Forbidden")
 
-    def _request(self, path, method="GET", payload=None, cookie=""):
+    def test_meeting_minutes_are_pa_uploaded_and_semantically_retrieved_for_collector(self):
+        uploaded_date = web_app._today().isoformat()
+        pa_cookie = web_app._session_cookie({"wsgi.url_scheme": "http"}, "pa", 41).split(";", 1)[0]
+        collector_cookie = web_app._session_cookie(
+            {"wsgi.url_scheme": "http"}, "collector", 17
+        ).split(";", 1)[0]
+        connection = FakeWorkspaceConnection()
+        pa_profile = {
+            "id": 41,
+            "full_name": "Madurai PA",
+            "email": "pa.madurai@example.com",
+            "phone": "+91 91234 56789",
+            "city": "Madurai",
+            "approved_by_collector_id": 17,
+        }
+        collector_profiles = {
+            17: {"id": 17, "full_name": "Madurai Collector", "city": "Madurai"},
+            18: {"id": 18, "full_name": "Chennai Collector", "city": "Chennai"},
+        }
+        llm_messages = []
+
+        def fake_embedder(texts):
+            return [
+                [1.0, 0.0]
+                if "bridge" in text.lower() or "repair" in text.lower()
+                else [0.0, 1.0]
+                for text in texts
+            ]
+
+        fake_llm = SimpleNamespace(
+            invoke=lambda messages: (
+                llm_messages.append(messages)
+                or SimpleNamespace(content="The bridge repair is scheduled for next month.")
+            )
+        )
+        with patch.object(web_app, "DATABASE_URL", "postgresql://test/db"), patch.object(
+            web_app, "_COLLECTOR_SCHEMA_URL", "postgresql://test/db"
+        ), patch("web_app.psycopg.connect", return_value=connection), patch.object(
+            web_app, "_get_pa_profile", return_value=pa_profile
+        ), patch.object(
+            web_app, "_get_collector_profile",
+            side_effect=lambda collector_id: collector_profiles.get(collector_id),
+        ), patch.object(
+            web_app, "_meeting_embedder", return_value=fake_embedder
+        ), patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}), patch(
+            "langchain_groq.ChatGroq", return_value=fake_llm
+        ):
+            for department, information in (
+                ("Revenue Department", "Land registration applications need identity documents."),
+                ("Public Works Department", "Bridge repair is scheduled for next month after inspection."),
+            ):
+                status, _, _ = self._request(
+                    "/api/meeting-minutes/upload",
+                    method="POST",
+                    payload={
+                        "meeting_date": uploaded_date,
+                        "department": department,
+                        "information": information,
+                    },
+                    cookie=pa_cookie,
+                )
+                self.assertEqual(status, "201 Created")
+
+            status, _, body = self._request(
+                "/api/meeting-minutes/chat",
+                method="POST",
+                payload={
+                    "meeting_date": uploaded_date,
+                    "question": "What is the bridge repair schedule?",
+                },
+                cookie=collector_cookie,
+            )
+
+            self.assertEqual(status, "200 OK")
+            self.assertIn("next month", json.loads(body)["answer"])
+            evidence = llm_messages[0][-1]["content"]
+            self.assertIn("Public Works Department", evidence)
+            self.assertIn("Bridge repair", evidence)
+            self.assertNotIn("Revenue Department", evidence)
+            self.assertEqual(len(connection.minutes), 2)
+            self.assertTrue(all(
+                record["collector_account_id"] == 17
+                for record in connection.minutes.values()
+            ))
+            self.assertEqual(
+                web_app._retrieve_meeting_minutes(uploaded_date, "meeting recap", 18),
+                [],
+            )
+
+    def test_meeting_minutes_routes_enforce_pa_and_collector_roles(self):
+        pa_cookie = f"{web_app.COOKIE_NAME}={web_app.create_session_token(role='pa')}"
+        collector_cookie = (
+            f"{web_app.COOKIE_NAME}={web_app.create_session_token(role='collector')}"
+        )
+
+        status, _, _ = self._request(
+            "/api/meeting-minutes/chat",
+            method="POST",
+            payload={"meeting_date": web_app._today().isoformat(), "question": "What was decided?"},
+            cookie=pa_cookie,
+        )
+        self.assertEqual(status, "403 Forbidden")
+
+        status, _, _ = self._request(
+            "/api/meeting-minutes/upload",
+            method="POST",
+            payload={
+                "meeting_date": web_app._today().isoformat(),
+                "department": "Revenue",
+                "information": "Meeting information.",
+            },
+            cookie=collector_cookie,
+        )
+        self.assertEqual(status, "403 Forbidden")
+
+    def test_broad_meeting_query_retrieves_date_notes_for_a_concise_groq_summary(self):
+        uploaded_date = web_app._today().isoformat()
+        older_date = (web_app._today() - timedelta(days=1)).isoformat()
+        pa_cookie = web_app._session_cookie({"wsgi.url_scheme": "http"}, "pa", 41).split(";", 1)[0]
+        collector_cookie = web_app._session_cookie(
+            {"wsgi.url_scheme": "http"}, "collector", 17
+        ).split(";", 1)[0]
+        connection = FakeWorkspaceConnection()
+        pa_profile = {
+            "id": 41,
+            "full_name": "Madurai PA",
+            "email": "pa.madurai@example.com",
+            "phone": "+91 91234 56789",
+            "city": "Madurai",
+            "approved_by_collector_id": 17,
+        }
+        collector_profile = {
+            "id": 17,
+            "full_name": "Madurai Collector",
+            "city": "Madurai",
+        }
+        llm_messages = []
+
+        def fake_embedder(texts):
+            return [[0.0, 1.0] if text == "About meeting" else [1.0, 0.0] for text in texts]
+
+        def fake_invoke(messages):
+            llm_messages.append(messages)
+            return SimpleNamespace(content="- Enrollment needs follow-up.\n- Attendance should be monitored.")
+
+        fake_llm = SimpleNamespace(invoke=fake_invoke)
+        with patch.object(web_app, "DATABASE_URL", "postgresql://test/db"), patch.object(
+            web_app, "_COLLECTOR_SCHEMA_URL", "postgresql://test/db"
+        ), patch("web_app.psycopg.connect", return_value=connection), patch.object(
+            web_app, "_get_pa_profile", return_value=pa_profile
+        ), patch.object(
+            web_app, "_get_collector_profile", return_value=collector_profile
+        ), patch.object(
+            web_app, "_meeting_embedder", return_value=fake_embedder
+        ), patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}), patch(
+            "langchain_groq.ChatGroq", return_value=fake_llm
+        ):
+            for meeting_date, department, information in (
+                (uploaded_date, "Education Department", "Student enrollment needs follow-up."),
+                (uploaded_date, "School Administration", "Daily attendance should be monitored."),
+                (older_date, "Health Department", "The clinic schedule was reviewed."),
+            ):
+                status, _, _ = self._request(
+                    "/api/meeting-minutes/upload",
+                    method="POST",
+                    payload={
+                        "meeting_date": meeting_date,
+                        "department": department,
+                        "information": information,
+                    },
+                    cookie=pa_cookie,
+                )
+                self.assertEqual(status, "201 Created")
+
+            status, _, body = self._request(
+                "/api/meeting-minutes/chat",
+                method="POST",
+                payload={"meeting_date": uploaded_date, "question": "About meeting"},
+                cookie=collector_cookie,
+            )
+
+        self.assertEqual(status, "200 OK")
+        self.assertIn("Enrollment needs follow-up", json.loads(body)["answer"])
+        evidence = llm_messages[0][-1]["content"]
+        self.assertIn("Student enrollment needs follow-up", evidence)
+        self.assertIn("Daily attendance should be monitored", evidence)
+        self.assertNotIn("clinic schedule", evidence)
+        self.assertIn("only the essential points as concise bullets", llm_messages[0][0]["content"])
+
+    def test_meeting_minutes_surfaces_groq_api_errors_as_gateway_errors(self):
+        collector_cookie = (
+            f"{web_app.COOKIE_NAME}={web_app.create_session_token(role='collector')}"
+        )
+
+        def fail_invoke(_messages):
+            raise APIError("upstream unavailable", request=None, body=None)
+
+        fake_llm = SimpleNamespace(invoke=fail_invoke)
+        with patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}), patch.object(
+            web_app,
+            "_retrieve_meeting_minutes",
+            return_value=[{
+                "meeting_date": web_app._today().isoformat(),
+                "department": "Revenue",
+                "text": "The department will provide a status report.",
+                "score": 0.8,
+            }],
+        ), patch("langchain_groq.ChatGroq", return_value=fake_llm):
+            status, _, body = self._request(
+                "/api/meeting-minutes/chat",
+                method="POST",
+                payload={
+                    "meeting_date": web_app._today().isoformat(),
+                    "question": "What will the department provide?",
+                },
+                cookie=collector_cookie,
+            )
+
+        self.assertEqual(status, "502 Bad Gateway")
+        self.assertIn("could not generate an answer", json.loads(body)["error"])
+
+    def test_public_registration_creates_a_public_session_and_login_role(self):
+        profile = {
+            "id": 73,
+            "full_name": "Nila Resident",
+            "age": 34,
+            "email": "nila@example.com",
+            "phone": "+919876543210",
+            "district": "Madurai",
+            "area": "Anna Nagar",
+        }
+        with patch.object(web_app, "DATABASE_URL", "postgresql://test/db"), patch.object(
+            web_app, "_login_is_limited", return_value=False
+        ), patch.object(web_app, "_register_public_user", return_value=profile), patch.object(
+            web_app, "_authenticate_registered_collector", return_value=None
+        ), patch.object(web_app, "_authenticate_registered_pa", return_value=None), patch.object(
+            web_app, "_authenticate_registered_public_user", return_value=profile
+        ), patch.object(web_app, "_get_public_profile", return_value=profile):
+            status, headers, body = self._request(
+                "/api/register-public",
+                method="POST",
+                payload={"email": "nila@example.com"},
+            )
+            response = json.loads(body)
+            self.assertEqual(status, "201 Created")
+            self.assertEqual(response["role"], "public")
+            self.assertEqual(response["public_profile"]["district"], "Madurai")
+
+            cookie = dict(headers)["Set-Cookie"].split(";", 1)[0]
+            status, _, body = self._request("/api/session", cookie=cookie)
+            self.assertEqual(status, "200 OK")
+            self.assertEqual(json.loads(body)["role"], "public")
+            self.assertEqual(json.loads(body)["public_profile"]["area"], "Anna Nagar")
+
+            status, headers, body = self._request(
+                "/api/login",
+                method="POST",
+                payload={"username": "nila@example.com", "password": "valid-password"},
+            )
+            self.assertEqual(status, "200 OK")
+            self.assertEqual(json.loads(body)["role"], "public")
+            self.assertEqual(
+                web_app._session_role(
+                    dict(headers)["Set-Cookie"].split(";", 1)[0].split("=", 1)[1]
+                ),
+                "public",
+            )
+
+    def test_public_accounts_cannot_access_collector_dashboard_apis(self):
+        cookie = web_app._session_cookie(
+            {"wsgi.url_scheme": "http"}, "public", 73
+        ).split(";", 1)[0]
+        status, _, body = self._request("/api/dashboard", cookie=cookie)
+
+        self.assertEqual(status, "403 Forbidden")
+        self.assertIn("public issue reports only", json.loads(body)["error"])
+
+    def test_public_user_registration_is_postgres_backed_and_password_hashed(self):
+        registration = {
+            "full_name": "Nila Resident",
+            "age": 34,
+            "email": "nila@example.com",
+            "phone": "+919876543210",
+            "district": "Madurai",
+            "area": "Anna Nagar",
+            "password": "a-secure-public-password",
+            "password_confirmation": "a-secure-public-password",
+        }
+        database = {"row": None}
+
+        class FakePublicAccountConnection:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def execute(self, query, params=None):
+                normalized_query = " ".join(query.split()).lower()
+                if normalized_query.startswith("insert into public_users"):
+                    database["row"] = (73, *params)
+                    self.result = (73, *params[:6])
+                elif normalized_query.startswith("select id, full_name, age, email"):
+                    self.result = database["row"]
+                else:
+                    self.result = None
+                return self
+
+            def fetchone(self):
+                return self.result
+
+        connection = FakePublicAccountConnection()
+        with patch.object(web_app, "DATABASE_URL", "postgresql://test/db"), patch.object(
+            web_app, "_collector_db_connection", return_value=connection
+        ), patch.object(web_app, "_ensure_collector_account_table"):
+            profile = web_app._register_public_user(registration)
+            authenticated = web_app._authenticate_registered_public_user(
+                "NILA@example.com", registration["password"]
+            )
+
+        self.assertEqual(profile["id"], 73)
+        self.assertEqual(profile["age"], 34)
+        self.assertEqual(profile["district"], "Madurai")
+        self.assertTrue(
+            web_app._verify_collector_password(registration["password"], database["row"][7])
+        )
+        self.assertEqual(authenticated["email"], "nila@example.com")
+
+    def test_public_registration_validates_age_and_profile_fields(self):
+        registration = {
+            "full_name": " Nila Resident ",
+            "age": 34,
+            "email": "NILA@example.com",
+            "phone": "+91 98765 43210",
+            "district": "Madurai",
+            "area": " Anna Nagar ",
+            "password": "a-secure-public-password",
+            "password_confirmation": "a-secure-public-password",
+        }
+        account = web_app._validate_public_registration(registration)
+        self.assertEqual(account["email"], "nila@example.com")
+        self.assertEqual(account["district"], "Madurai")
+        self.assertEqual(account["area"], "Anna Nagar")
+
+        registration["age"] = True
+        with self.assertRaises(web_app.RequestError):
+            web_app._validate_public_registration(registration)
+
+    def test_public_issue_categories_and_area_normalization(self):
+        self.assertEqual(
+            web_app._categorize_public_issue("The drainage is blocked and water is overflowing."),
+            "drainage",
+        )
+        self.assertEqual(
+            web_app._categorize_public_issue("No drinking water supply in the neighbourhood."),
+            "water",
+        )
+        self.assertEqual(
+            web_app._categorize_public_issue("There is a large pothole on the road."),
+            "roads",
+        )
+        self.assertEqual(
+            web_app._categorize_public_issue("The local school needs a classroom repair."),
+            "education",
+        )
+        self.assertEqual(
+            web_app._normalize_public_issue_area("  Anna-Nagar "),
+            web_app._normalize_public_issue_area("anna nagar"),
+        )
+
+    def test_public_issue_submissions_deduplicate_by_district_area_and_category(self):
+        class FakeIssueConnection:
+            def __init__(self):
+                self.issues = {}
+                self.reports = set()
+                self.next_id = 1
+                self.result = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def execute(self, query, params=None):
+                normalized_query = " ".join(query.split()).lower()
+                params = params or ()
+                self.result = None
+                if normalized_query.startswith("insert into public_issues"):
+                    district, area, area_key, category, description, creator_id = params
+                    key = (district, area_key, category)
+                    issue = self.issues.get(key)
+                    if issue is None:
+                        issue = {
+                            "id": self.next_id,
+                            "district": district,
+                            "area_name": area,
+                            "description": description,
+                            "category": category,
+                            "status": "open",
+                            "created_by": creator_id,
+                            "created_at": datetime.now(timezone.utc),
+                        }
+                        self.issues[key] = issue
+                        self.next_id += 1
+                    self.result = tuple(
+                        issue[key]
+                        for key in ("id", "area_name", "description", "category", "status", "created_at")
+                    )
+                elif normalized_query.startswith("insert into public_issue_reports"):
+                    self.reports.add((params[0], params[1]))
+                elif normalized_query.startswith("select count(*) from public_issue_reports"):
+                    self.result = (
+                        sum(issue_id == params[0] for issue_id, _ in self.reports),
+                    )
+                return self
+
+            def fetchone(self):
+                return self.result
+
+        profiles = {
+            1: {"id": 1, "district": "Madurai"},
+            2: {"id": 2, "district": "Madurai"},
+            3: {"id": 3, "district": "Chennai"},
+        }
+        connection = FakeIssueConnection()
+        with patch.object(web_app, "DATABASE_URL", "postgresql://test/db"), patch.object(
+            web_app, "_COLLECTOR_SCHEMA_URL", "postgresql://test/db"
+        ), patch.object(web_app, "_get_public_profile", side_effect=profiles.get), patch.object(
+            web_app, "_collector_db_connection", return_value=connection
+        ), patch.object(web_app, "_ensure_collector_account_table"):
+            first = web_app._submit_public_issue(
+                1,
+                {"area_name": "Anna Nagar", "description": "No water supply in the area."},
+            )
+            duplicate = web_app._submit_public_issue(
+                2,
+                {"area_name": "anna-nagar", "description": "Water is not supplied in the area!"},
+            )
+            other_district = web_app._submit_public_issue(
+                3,
+                {"area_name": "anna nagar", "description": "No water supply in the area."},
+            )
+
+        self.assertEqual(first["id"], duplicate["id"])
+        self.assertEqual(first["report_count"], 1)
+        self.assertEqual(duplicate["report_count"], 2)
+        self.assertNotEqual(first["id"], other_district["id"])
+        self.assertEqual(len(connection.issues), 2)
+
+    def test_collector_public_issue_list_is_filtered_to_registered_district(self):
+        class FakeIssueListConnection:
+            def __init__(self):
+                self.queries = []
+                self.result = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def execute(self, query, params=None):
+                normalized_query = " ".join(query.split()).lower()
+                self.queries.append((normalized_query, params))
+                if normalized_query.startswith("select i.id, i.area_name"):
+                    self.result = [
+                        (
+                            91,
+                            "Anna Nagar",
+                            "Water supply is unavailable.",
+                            "water",
+                            "open",
+                            2,
+                            datetime.now(timezone.utc),
+                            ["Water supply is unavailable.", "No water since yesterday."],
+                        )
+                    ]
+                elif normalized_query.startswith("select category, count(*)"):
+                    self.result = [("water", 1)]
+                return self
+
+            def fetchall(self):
+                return self.result
+
+        connection = FakeIssueListConnection()
+        collector = {
+            "id": 17,
+            "full_name": "Madurai Collector",
+            "email": "collector@example.com",
+            "phone": "9876543210",
+            "city": "Madurai",
+        }
+        with patch.object(web_app, "DATABASE_URL", "postgresql://test/db"), patch.object(
+            web_app, "_COLLECTOR_SCHEMA_URL", "postgresql://test/db"
+        ), patch.object(web_app, "_get_collector_profile", return_value=collector), patch.object(
+            web_app, "_collector_db_connection", return_value=connection
+        ), patch.object(web_app, "_ensure_collector_account_table"):
+            result = web_app._list_public_issues("collector", 17)
+
+        self.assertEqual(result["district"], "Madurai")
+        self.assertEqual(result["open_count"], 1)
+        self.assertEqual(result["issues"][0]["report_count"], 2)
+        self.assertIn("i.district = %s and i.status = 'open'", connection.queries[0][0])
+        self.assertEqual(connection.queries[0][1], ("Madurai",))
+
+    def test_collector_cannot_resolve_an_issue_from_another_district(self):
+        class FakeResolutionConnection:
+            def __init__(self):
+                self.result = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def execute(self, query, params=None):
+                normalized_query = " ".join(query.split()).lower()
+                self.result = None
+                if normalized_query.startswith("select district, status from public_issues"):
+                    self.result = ("Chennai", "open")
+                return self
+
+            def fetchone(self):
+                return self.result
+
+        collector = {
+            "id": 17,
+            "full_name": "Madurai Collector",
+            "email": "collector@example.com",
+            "phone": "9876543210",
+            "city": "Madurai",
+        }
+        connection = FakeResolutionConnection()
+        with patch.object(web_app, "DATABASE_URL", "postgresql://test/db"), patch.object(
+            web_app, "_COLLECTOR_SCHEMA_URL", "postgresql://test/db"
+        ), patch.object(web_app, "_get_collector_profile", return_value=collector), patch.object(
+            web_app, "_collector_db_connection", return_value=connection
+        ), patch.object(web_app, "_ensure_collector_account_table"):
+            with self.assertRaises(web_app.RequestError) as error:
+                web_app._resolve_public_issue(91, 17)
+
+        self.assertEqual(error.exception.status, "403 Forbidden")
+
+    def test_collector_can_resolve_an_open_issue_in_own_district(self):
+        class FakeResolutionConnection:
+            def __init__(self):
+                self.query = ""
+                self.params = None
+                self.result = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def execute(self, query, params=None):
+                self.query = " ".join(query.split()).lower()
+                self.params = params
+                self.result = (params[1], "resolved")
+                return self
+
+            def fetchone(self):
+                return self.result
+
+        collector = {
+            "id": 17,
+            "full_name": "Madurai Collector",
+            "email": "collector@example.com",
+            "phone": "9876543210",
+            "city": "Madurai",
+        }
+        connection = FakeResolutionConnection()
+        with patch.object(web_app, "DATABASE_URL", "postgresql://test/db"), patch.object(
+            web_app, "_COLLECTOR_SCHEMA_URL", "postgresql://test/db"
+        ), patch.object(web_app, "_get_collector_profile", return_value=collector), patch.object(
+            web_app, "_collector_db_connection", return_value=connection
+        ), patch.object(web_app, "_ensure_collector_account_table"):
+            result = web_app._resolve_public_issue(91, 17)
+
+        self.assertEqual(result, {"id": 91, "status": "resolved"})
+        self.assertIn("where id = %s and district = %s and status = 'open'", connection.query)
+        self.assertEqual(connection.params, (17, 91, "Madurai"))
+
+    def _request(self, path, method="GET", payload=None, cookie="", query_string=""):
         raw_body = json.dumps(payload or {}).encode("utf-8")
         environ = {
             "PATH_INFO": path,
-            "QUERY_STRING": "",
+            "QUERY_STRING": query_string,
             "REQUEST_METHOD": method,
             "CONTENT_LENGTH": str(len(raw_body)) if payload is not None else "0",
             "CONTENT_TYPE": "application/json",
@@ -161,6 +1819,343 @@ class WebsiteAuthenticationTests(unittest.TestCase):
 
 
 class WebsiteChatResponseTests(unittest.TestCase):
+    def test_answer_evaluation_parser_validates_score_ranges_and_claim_counts(self):
+        parsed = web_app._parse_answer_evaluation(json.dumps({
+            "accuracy_score": 87.5,
+            "relevance_score": 92,
+            "factual_claims": 4,
+            "unsupported_claims": 1,
+        }))
+
+        self.assertEqual(parsed["accuracy_score"], 87.5)
+        self.assertEqual(parsed["relevance_score"], 92)
+        self.assertIsNone(web_app._parse_answer_evaluation(json.dumps({
+            "accuracy_score": 101,
+            "relevance_score": 92,
+            "factual_claims": 4,
+            "unsupported_claims": 1,
+        })))
+        self.assertIsNone(web_app._parse_answer_evaluation(json.dumps({
+            "accuracy_score": 87,
+            "relevance_score": 92,
+            "factual_claims": 2,
+            "unsupported_claims": 3,
+        })))
+
+    def test_assistant_evaluation_summary_is_collector_scoped_and_claim_weighted(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            web_app, "DATABASE_PATH", Path(temp_dir) / "evaluations.sqlite3"
+        ):
+            incident_dashboard.initialize_database(str(web_app.DATABASE_PATH))
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            with closing(incident_dashboard.connect_database(
+                str(web_app.DATABASE_PATH)
+            )) as connection, connection:
+                connection.executemany(
+                    """
+                    INSERT INTO assistant_answer_evaluations
+                        (collector_id, status, accuracy_score, relevance_score,
+                         factual_claims, unsupported_claims, evaluator_model, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (18, "scored", 80, 90, 5, 2, "test-model", now),
+                        (18, "scored", 100, 70, 0, 0, "test-model", now),
+                        (18, "pending", None, None, None, None, "test-model", now),
+                        (19, "scored", 0, 0, 10, 10, "test-model", now),
+                    ],
+                )
+
+            summary = web_app._assistant_evaluation_summary(18)
+
+        self.assertEqual(summary["evaluatedAnswers"], 2)
+        self.assertEqual(summary["pendingAnswers"], 1)
+        self.assertEqual(summary["accuracy"], 90)
+        self.assertEqual(summary["relevance"], 80)
+        self.assertEqual(summary["hallucinationRate"], 40)
+        self.assertEqual(summary["factualClaims"], 5)
+        self.assertEqual(summary["unsupportedClaims"], 2)
+
+    def test_assistant_evaluation_worker_scores_against_retrieved_evidence(self):
+        evaluator_output = json.dumps({
+            "accuracy_score": 88,
+            "relevance_score": 94,
+            "factual_claims": 4,
+            "unsupported_claims": 1,
+        })
+        calls = []
+        fake_evaluator = SimpleNamespace(
+            invoke=lambda messages: (
+                calls.append(messages) or SimpleNamespace(content=evaluator_output)
+            )
+        )
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            web_app, "DATABASE_PATH", Path(temp_dir) / "evaluations.sqlite3"
+        ), patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}), patch(
+            "langchain_groq.ChatGroq", return_value=fake_evaluator
+        ):
+            incident_dashboard.initialize_database(str(web_app.DATABASE_PATH))
+            with closing(incident_dashboard.connect_database(
+                str(web_app.DATABASE_PATH)
+            )) as connection, connection:
+                cursor = connection.execute(
+                    """
+                    INSERT INTO assistant_answer_evaluations
+                        (collector_id, status, evaluator_model, created_at)
+                    VALUES (18, 'pending', 'test-model', ?)
+                    """,
+                    (datetime.now(timezone.utc).isoformat(timespec="seconds"),),
+                )
+                evaluation_id = int(cursor.lastrowid)
+
+            web_app._run_assistant_evaluation(
+                evaluation_id,
+                "How many reports were found?",
+                "Three reports were found.",
+                "[1] District portal\nThree reports were listed.",
+                "test-model",
+            )
+            summary = web_app._assistant_evaluation_summary(18)
+
+        self.assertIn("reference_evidence", calls[0][-1]["content"])
+        self.assertEqual(summary["evaluatedAnswers"], 1)
+        self.assertEqual(summary["accuracy"], 88)
+        self.assertEqual(summary["relevance"], 94)
+        self.assertEqual(summary["hallucinationRate"], 25)
+
+    def test_user_link_extraction_searches_official_subdomains_for_short_page_shells(self):
+        page_url = "https://www.tn.gov.in/go.php?dep_id=Mg==&year=MjAyNg=="
+        shell_content = "Government of Tamil Nadu. " * 6
+        search_content = (
+            "The Agriculture - Farmers Welfare Department published new Government Orders. "
+            * 5
+        )
+        extract_response = SimpleNamespace(json=lambda: {
+            "results": [{
+                "url": page_url,
+                "title": "Government of Tamil Nadu",
+                "raw_content": shell_content,
+            }]
+        })
+        search_response = SimpleNamespace(json=lambda: {
+            "results": [
+                {
+                    "url": "https://cms.tn.gov.in/government-orders/agriculture",
+                    "title": "Agriculture - Farmers Welfare Department",
+                    "content": search_content,
+                },
+                {
+                    "url": "https://tn.gov.in.attacker.example/fake",
+                    "title": "Unrelated result",
+                    "content": "This result must not be used.",
+                },
+            ]
+        })
+        crawl_response = SimpleNamespace(json=lambda: {
+            "results": [],
+            "failed_results": [{"url": page_url, "error": "No crawlable links found."}],
+        })
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "test-key"}), patch.object(
+            web_app,
+            "_approved_request",
+            side_effect=[crawl_response, extract_response, search_response],
+        ) as approved_request:
+            pages = web_app._extract_user_links(
+                [page_url], "What are the farmer welfare department orders?"
+            )
+
+        self.assertEqual(len(pages), 1)
+        self.assertEqual(
+            pages[0]["url"],
+            "https://cms.tn.gov.in/government-orders/agriculture",
+        )
+        self.assertIn("Farmers Welfare", pages[0]["content"])
+        self.assertEqual(approved_request.call_count, 3)
+        crawl_payload = approved_request.call_args_list[0].kwargs["json_body"]
+        self.assertEqual(crawl_payload["url"], page_url)
+        self.assertFalse(crawl_payload["allow_external"])
+        search_payload = approved_request.call_args_list[2].kwargs["json_body"]
+        self.assertEqual(search_payload["include_domains"], ["tn.gov.in"])
+
+    def test_user_link_extraction_crawls_from_the_submitted_url(self):
+        page_url = "https://www.tn.gov.in/services.php"
+        crawl_content = "Tamil Nadu government services include these citizen services. " * 6
+        crawl_response = SimpleNamespace(json=lambda: {
+            "results": [
+                {
+                    "url": "https://www.tn.gov.in/services/citizen-services.php",
+                    "title": "Citizen Services",
+                    "raw_content": crawl_content,
+                },
+                {
+                    "url": "https://tn.gov.in.attacker.example/services",
+                    "title": "Unrelated page",
+                    "raw_content": "This page must not be used.",
+                },
+            ],
+            "failed_results": [],
+        })
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "test-key"}), patch.object(
+            web_app,
+            "_approved_request",
+            return_value=crawl_response,
+        ) as approved_request:
+            pages = web_app._extract_user_links(
+                [page_url], "What services are available?"
+            )
+
+        self.assertEqual(len(pages), 1)
+        self.assertEqual(
+            pages[0]["url"],
+            "https://www.tn.gov.in/services/citizen-services.php",
+        )
+        self.assertIn("citizen services", pages[0]["content"])
+        self.assertEqual(approved_request.call_count, 1)
+        crawl_call = approved_request.call_args_list[0]
+        self.assertTrue(crawl_call.args[1].endswith("/crawl"))
+        crawl_payload = crawl_call.kwargs["json_body"]
+        self.assertEqual(crawl_payload["url"], page_url)
+        self.assertEqual(crawl_payload["max_depth"], 2)
+        self.assertEqual(crawl_payload["select_domains"], [r"^(?:[a-z0-9-]+\.)*tn\.gov\.in$"])
+
+    def test_user_link_extraction_keeps_sufficient_direct_page_content(self):
+        page_url = "https://www.tn.gov.in/go.php?dep_id=Mg==&year=MjAyNg=="
+        direct_content = "Agriculture department Government Order details. " * 8
+        extract_response = SimpleNamespace(json=lambda: {
+            "results": [{
+                "url": page_url,
+                "title": "Agriculture Government Orders",
+                "raw_content": direct_content,
+            }]
+        })
+        crawl_response = SimpleNamespace(json=lambda: {
+            "results": [],
+            "failed_results": [],
+        })
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "test-key"}), patch.object(
+            web_app, "_approved_request", side_effect=[crawl_response, extract_response]
+        ) as approved_request:
+            pages = web_app._extract_user_links([page_url], "Summarize these orders")
+
+        self.assertEqual(pages[0]["url"], page_url)
+        self.assertIn("Government Order details", pages[0]["content"])
+        self.assertEqual(approved_request.call_count, 2)
+
+    def test_incident_refresh_ingests_each_tavily_district_group(self):
+        record = {
+            "title": "Flooding reported in Madurai",
+            "description": "Flooding affected streets in Madurai.",
+            "district": "Madurai",
+            "category": "flood_rain",
+            "published_at": datetime.now(timezone.utc) - timedelta(minutes=1),
+            "source_url": "https://www.thehindu.com/news/cities/Madurai/weekly-test/",
+            "source_name": "The Hindu - Madurai",
+            "evidence_level": "reported_news",
+        }
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            web_app, "DATABASE_PATH", Path(temp_dir) / "incidents.sqlite3"
+        ), patch.object(web_app, "_refresh_rss_source", return_value=[]), patch.object(
+            web_app, "_refresh_tavily_incidents", return_value=[record]
+        ) as tavily_refresh, patch.dict(os.environ, {"TAVILY_API_KEY": "test-key"}):
+            result = web_app._refresh_incident_database()
+            snapshot = incident_dashboard.dashboard_snapshot(
+                str(web_app.DATABASE_PATH)
+            )
+
+        self.assertEqual(tavily_refresh.call_count, 3)
+        southern_query = tavily_refresh.call_args_list[2].args[0]
+        self.assertIn("Dindigul", southern_query)
+        self.assertIn("Kodaikanal", southern_query)
+        tavily_results = [
+            item for item in result["results"] if item["source"].startswith("Tavily Search")
+        ]
+        self.assertEqual(len(tavily_results), 3)
+        self.assertEqual(sum(item["incidents_added"] for item in tavily_results), 1)
+        self.assertEqual(snapshot["reported_by_district_7d"], {"Madurai": 1}, result)
+
+    def test_tavily_incident_search_ingests_only_approved_recent_district_reports(self):
+        now = datetime.now(timezone.utc)
+        search_response = SimpleNamespace(json=lambda: {
+            "results": [
+                {
+                    "title": "Flooding reported in Madurai",
+                    "url": "https://www.thehindu.com/news/cities/Madurai/flooding/",
+                    "published_date": (now - timedelta(days=2)).isoformat(),
+                    "content": "Heavy rain caused flooding in several Madurai streets.",
+                    "raw_content": "Unrelated page navigation and article recommendations.",
+                },
+                {
+                    "title": "Old fire report in Madurai",
+                    "url": "https://www.thehindu.com/news/cities/Madurai/old-fire/",
+                    "published_date": (now - timedelta(days=8)).isoformat(),
+                    "content": "A fire was reported in Madurai.",
+                },
+                {
+                    "title": "Undated Madurai road incident",
+                    "url": "https://www.thehindu.com/news/cities/Madurai/undated/",
+                    "content": "A road accident was reported in Madurai.",
+                },
+                {
+                    "title": "Flooding reported in Madurai",
+                    "url": "https://unapproved.example/madurai/flooding/",
+                    "published_date": (now - timedelta(days=1)).isoformat(),
+                    "content": "Heavy rain caused flooding in Madurai.",
+                },
+                {
+                    "title": "Tamil Nadu rainfall update",
+                    "url": "https://www.thehindu.com/news/cities/Madurai/weather/",
+                    "published_date": (now - timedelta(days=1)).isoformat(),
+                    "content": "The weekly weather outlook is published.",
+                },
+                {
+                    "title": "Minibus falls into gorge on Kodaikanal-Palani ghat road, 18 injured | Madurai News",
+                    "url": "https://timesofindia.indiatimes.com/city/madurai/minibus-crash/articleshow/1.cms",
+                    "published_date": (now - timedelta(days=5)).isoformat(),
+                    "content": (
+                        "MADURAI: A minibus fell into a gorge near Savarikkadu "
+                        "along the Kodaikanal-Palani ghat road."
+                    ),
+                },
+                {
+                    "title": "Falls emerge as injury threat in India, surpass road crashes | Hyderabad News",
+                    "url": "https://timesofindia.indiatimes.com/city/hyderabad/falls/articleshow/2.cms",
+                    "published_date": (now - timedelta(days=1)).isoformat(),
+                    "content": "Recent recommendations mention Madurai and Chennai in navigation.",
+                },
+                {
+                    "title": "Tenkasi district takes precautionary measures to avert avian influenza outbreak",
+                    "url": "https://www.thehindu.com/news/cities/Madurai/tenkasi-health/",
+                    "published_date": (now - timedelta(days=1)).isoformat(),
+                    "content": "Officials disinfect vehicles to prevent the disease from entering Tenkasi.",
+                },
+            ]
+        })
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "test-key"}), patch.object(
+            web_app, "_approved_request", return_value=search_response
+        ) as approved_request:
+            records = web_app._refresh_tavily_incidents(
+                "Madurai district incident reports in the past week"
+            )
+
+        self.assertEqual(len(records), 2)
+        madurai_record = next(record for record in records if record["district"] == "Madurai")
+        dindigul_record = next(record for record in records if record["district"] == "Dindigul")
+        self.assertEqual(madurai_record["category"], "flood_rain")
+        self.assertEqual(madurai_record["source_name"], "The Hindu - Madurai")
+        self.assertEqual(
+            madurai_record["description"],
+            search_response.json()["results"][0]["content"],
+        )
+        self.assertEqual(dindigul_record["category"], "road_accident")
+        self.assertIn("Kodaikanal-Palani", dindigul_record["description"])
+        search_payload = approved_request.call_args.kwargs["json_body"]
+        self.assertEqual(search_payload["topic"], "general")
+        self.assertEqual(search_payload["time_range"], "week")
+        self.assertEqual(search_payload["search_depth"], "basic")
+        self.assertTrue(search_payload["filter_by_published_date"])
+        self.assertNotIn("include_raw_content", search_payload)
+        self.assertIn("www.thehindu.com", search_payload["include_domains"])
+
     def test_tavily_searches_approved_sites_and_extracts_matching_pages(self):
         search_response = SimpleNamespace(json=lambda: {
             "results": [
@@ -205,6 +2200,8 @@ class WebsiteChatResponseTests(unittest.TestCase):
         requested_domains = approved_request.call_args_list[0].kwargs["json_body"]["include_domains"]
         self.assertIn("madurai.nic.in", requested_domains)
         self.assertIn("www.thehindu.com", requested_domains)
+        self.assertIn("api.agmarknet.gov.in", requested_domains)
+        self.assertIn("news.google.com", requested_domains)
         self.assertEqual(approved_request.call_count, 2)
 
     def test_unlinked_question_includes_tavily_evidence_and_citation(self):
@@ -240,13 +2237,24 @@ class WebsiteChatResponseTests(unittest.TestCase):
             web_app.district_index, "load_index", return_value=None
         ), patch.object(
             web_app, "_tavily_web_search", return_value=(tavily_result, None)
-        ), patch("langchain_groq.ChatGroq", return_value=fake_llm):
+        ), patch("langchain_groq.ChatGroq", return_value=fake_llm), patch.object(
+            web_app, "_queue_assistant_evaluation", return_value=73
+        ) as queue_evaluation:
             response = web_app._chat_response(
-                {"question": "What information is on the district portal?"}
+                {"question": "What information is on the district portal?"},
+                collector_id=18,
             )
 
         self.assertIn("Retrieved information from the district portal.", calls[0][-1]["content"])
         self.assertEqual(response["sources"][0]["url"], "https://madurai.nic.in/department/")
+        self.assertEqual(response["evaluation"], {"status": "pending", "id": 73})
+        queue_evaluation.assert_called_once()
+        self.assertEqual(queue_evaluation.call_args.args[:3], (
+            18,
+            "What information is on the district portal?",
+            "The district portal provides the requested information.",
+        ))
+        self.assertIn("Retrieved information from the district portal.", queue_evaluation.call_args.args[3])
 
     def test_structured_response_validation_rejects_incomplete_payload(self):
         payload = {
@@ -318,6 +2326,104 @@ class WebsiteChatResponseTests(unittest.TestCase):
         self.assertNotIn("invented", response["visualization_data"]["labels"])
         self.assertTrue(response["last_updated"])
 
+    def test_chat_last_seven_days_filters_totals_and_incident_evidence(self):
+        now = datetime.now(timezone.utc)
+        records = [
+            {
+                "title": "Recent flooding report",
+                "district": "Madurai",
+                "category": "flood_rain",
+                "published_at": now - timedelta(days=2),
+                "source_url": "https://www.thehindu.com/madurai/recent-flood/",
+                "source_name": "The Hindu - Madurai",
+            },
+            {
+                "title": "Older fire report",
+                "district": "Chennai",
+                "category": "fire",
+                "published_at": now - timedelta(days=10),
+                "source_url": "https://www.thehindu.com/chennai/older-fire/",
+                "source_name": "The Hindu - Chennai",
+            },
+        ]
+        payload = {
+            "response_type": "text",
+            "title": "Reported incidents",
+            "summary": "",
+            "answer": "One incident was reported in the requested period.",
+            "visualization_type": "none",
+            "visualization_data": {},
+            "key_observations": [],
+            "priority_alerts": [],
+            "sources": [],
+            "last_updated": "",
+        }
+        calls = []
+        fake_llm = SimpleNamespace(
+            invoke=lambda messages: (
+                calls.append(messages) or SimpleNamespace(content=json.dumps(payload))
+            )
+        )
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            web_app, "DATABASE_PATH", Path(temp_dir) / "chat.sqlite3"
+        ), patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}), patch.object(
+            web_app.district_index, "load_index", return_value=None
+        ), patch.object(
+            web_app, "_tavily_web_search", return_value=([], None)
+        ), patch("langchain_groq.ChatGroq", return_value=fake_llm):
+            incident_dashboard.ingest_records(
+                str(web_app.DATABASE_PATH), records, web_app.DISTRICTS
+            )
+            response = web_app._chat_response({
+                "question": "Summarize reported incidents across Tamil Nadu in the last 7 days"
+            })
+
+        model_evidence = calls[0][-1]["content"]
+        self.assertIn('"total_incidents":1', model_evidence)
+        self.assertIn("Recent flooding report", model_evidence)
+        self.assertNotIn("Older fire report", model_evidence)
+        self.assertEqual(
+            [source["url"] for source in response["sources"]],
+            ["https://www.thehindu.com/madurai/recent-flood/"],
+        )
+        self.assertTrue(response["last_updated"])
+
+    def test_chat_limits_sources_to_reliable_relevant_levels(self):
+        sources = [
+            {"name": "News one", "url": "https://news-one.example/report", "evidence_level": "reported_news"},
+            {"name": "Official one", "url": "https://one.gov.in/report", "evidence_level": "official"},
+            {"name": "Unrated", "url": "https://unrated.example/report", "evidence_level": "unspecified"},
+            {"name": "Official two", "url": "https://two.gov.in/report", "evidence_level": "official"},
+            {"name": "News two", "url": "https://news-two.example/report", "evidence_level": "reported_news"},
+        ]
+
+        selected = web_app._select_chat_sources(sources, limit=3)
+
+        self.assertEqual(
+            [source["name"] for source in selected],
+            ["Official one", "Official two", "News one"],
+        )
+        self.assertLessEqual(len(selected), 3)
+
+    def test_chat_surfaces_groq_sdk_parameter_mismatch_as_service_error(self):
+        fake_llm = SimpleNamespace(
+            invoke=lambda _messages: (_ for _ in ()).throw(
+                TypeError("Completions.create() got an unexpected keyword argument 'reasoning_effort'")
+            )
+        )
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            web_app, "DATABASE_PATH", Path(temp_dir) / "chat.sqlite3"
+        ), patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}), patch.object(
+            web_app.district_index, "load_index", return_value=None
+        ), patch.object(
+            web_app, "_tavily_web_search", return_value=([], None)
+        ), patch("langchain_groq.ChatGroq", return_value=fake_llm):
+            with self.assertRaises(web_app.RequestError) as error:
+                web_app._chat_response({"question": "Explain the role of the Revenue Department."})
+
+        self.assertEqual(error.exception.status, "503 Service Unavailable")
+        self.assertIn("compatible Groq SDK", error.exception.message)
+
     def test_unsupported_rainfall_chart_falls_back_to_text_with_limitation(self):
         payload = {
             "response_type": "line_chart",
@@ -376,14 +2482,14 @@ class WebsiteChatResponseTests(unittest.TestCase):
         self.assertEqual(response["response_type"], "text")
         self.assertEqual(response["visualization_type"], "none")
         self.assertIn("Revenue Department", response["answer"])
-        self.assertIn("general-knowledge questions", calls[1][0]["content"])
+        self.assertIn("Do not answer from general knowledge", calls[1][0]["content"])
 
-    def test_unlinked_general_question_can_use_general_knowledge(self):
+    def test_unlinked_general_question_without_evidence_reports_no_reliable_source(self):
         payload = {
             "response_type": "text",
             "title": "Revenue Department",
-            "summary": "General, non-official overview.",
-            "answer": "The department administers land and revenue matters.",
+            "summary": "No matching official source was retrieved.",
+            "answer": "I could not verify this from the reliable sources searched.",
             "visualization_type": "none",
             "visualization_data": {},
             "key_observations": [],
@@ -410,8 +2516,8 @@ class WebsiteChatResponseTests(unittest.TestCase):
             )
 
         self.assertEqual(response["response_type"], "text")
-        self.assertIn("land and revenue", response["answer"])
-        self.assertIn("general-knowledge questions", calls[0][0]["content"])
+        self.assertIn("could not verify", response["answer"])
+        self.assertIn("Do not fill evidence gaps from general knowledge", calls[0][0]["content"])
 
 
 if __name__ == "__main__":

@@ -62,6 +62,38 @@ class IncidentDashboardTests(unittest.TestCase):
         self.assertIsNone(snapshot["active_issues"])
         self.assertEqual(snapshot["reported_by_district"]["Madurai"], 1)
 
+    def test_local_crash_reports_with_different_headlines_are_deduplicated(self):
+        districts = {"Dindigul": ["Kodaikanal", "Palani"]}
+        published = datetime(2026, 11, 20, tzinfo=timezone.utc)
+        first = {
+            "title": "Three killed as van carrying 19 plunges into gorge in Kodaikanal",
+            "description": "A van plunged into a gorge near Kodaikanal on the ghat road.",
+            "district": "Dindigul",
+            "category": "road_accident",
+            "published_at": published,
+            "source_url": "https://news.example/accidents/kodaikanal-1",
+            "source_name": "News One",
+        }
+        second = {
+            **first,
+            "title": "Passengers injured as minibus plunges into gorge on ghat road",
+            "description": (
+                "The minibus plunged into the gorge near Kodaikanal on the "
+                "Kodaikanal-Palani road."
+            ),
+            "source_url": "https://news.example/accidents/kodaikanal-2",
+            "source_name": "News Two",
+        }
+
+        incident_dashboard.ingest_records(self.database, [first], districts)
+        result = incident_dashboard.ingest_records(self.database, [second], districts)
+
+        reports = incident_dashboard.district_incidents(self.database, "Dindigul")
+        self.assertEqual(result["incidents_added"], 0)
+        self.assertEqual(result["sources_added"], 1)
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(len(reports[0]["sources"]), 2)
+
     def test_dashboard_groups_reported_categories_by_district(self):
         records = [
             {
@@ -160,6 +192,152 @@ class IncidentDashboardTests(unittest.TestCase):
         snapshot = incident_dashboard.dashboard_snapshot(self.database, now)
         self.assertEqual(snapshot["reported_incidents_30d"], 3)
         self.assertEqual(snapshot["reported_districts_30d"], 2)
+
+    def test_map_counts_reports_from_today_and_yesterday_in_india_time(self):
+        now = datetime(2026, 11, 25, 9, 30, tzinfo=timezone.utc)
+        published_after, published_before = incident_dashboard.current_and_previous_day_window(now)
+        self.assertEqual(
+            published_after,
+            datetime(2026, 11, 23, 18, 30, tzinfo=timezone.utc),
+        )
+        self.assertEqual(published_before, now)
+
+        rows = []
+
+        def add_incident(district, category, index, published_at):
+            timestamp = published_at.isoformat(timespec="seconds")
+            rows.append((
+                f"{district}-{index}",
+                f"{district} distinct report {index}",
+                district,
+                category,
+                "",
+                None,
+                None,
+                0,
+                timestamp,
+                timestamp,
+                timestamp,
+            ))
+
+        for index in range(6):
+            add_incident(
+                "Madurai",
+                "flood_rain",
+                index,
+                published_after + timedelta(minutes=index),
+            )
+        for index in range(7):
+            add_incident(
+                "Theni",
+                "fire",
+                index,
+                now - timedelta(hours=index + 1),
+            )
+        add_incident(
+            "Madurai", "flood_rain", 6, published_after - timedelta(seconds=1)
+        )
+        add_incident("Chennai", "fire", 0, published_before + timedelta(seconds=1))
+        rows.append((
+            "undated",
+            "Undated Madurai report",
+            "Madurai",
+            "fire",
+            "",
+            None,
+            None,
+            0,
+            None,
+            now.isoformat(timespec="seconds"),
+            now.isoformat(timespec="seconds"),
+        ))
+
+        with incident_dashboard.connect_database(self.database) as connection:
+            connection.executemany(
+                """
+                INSERT INTO incidents
+                    (id, title, district, category, description, status, severity,
+                     is_verified, published_at, first_seen_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+
+        snapshot = incident_dashboard.dashboard_snapshot(self.database, now)
+
+        self.assertEqual(snapshot["reported_by_district_2d"], {"Madurai": 6, "Theni": 7})
+        self.assertEqual(snapshot["reported_incidents_2d"], 13)
+        self.assertEqual(snapshot["reported_incidents_2d"], sum(
+            snapshot["reported_by_district_2d"].values()
+        ))
+        self.assertEqual(snapshot["reported_districts_2d"], 2)
+        self.assertEqual(
+            snapshot["reported_categories_by_district_2d"],
+            {"Madurai": {"flood_rain": 6}, "Theni": {"fire": 7}},
+        )
+        self.assertEqual(
+            len(incident_dashboard.district_incidents(
+                self.database,
+                "Madurai",
+                published_after,
+                published_before,
+            )),
+            6,
+        )
+
+    def test_map_counts_reports_from_the_rolling_past_week(self):
+        now = datetime(2026, 11, 25, 9, 30, tzinfo=timezone.utc)
+        published_after, published_before = incident_dashboard.past_week_window(now)
+        self.assertEqual(published_after, now - timedelta(days=7))
+        self.assertEqual(published_before, now)
+
+        reports = [
+            ("week-start", "Madurai week-start report", "Madurai", published_after),
+            ("madurai-recent", "Madurai recent report", "Madurai", now - timedelta(days=2)),
+            ("theni-recent", "Theni recent report", "Theni", now - timedelta(hours=1)),
+            ("too-old", "Chennai old report", "Chennai", published_after - timedelta(seconds=1)),
+            ("future", "Coimbatore future report", "Coimbatore", now + timedelta(seconds=1)),
+        ]
+        timestamp = now.isoformat(timespec="seconds")
+        with incident_dashboard.connect_database(self.database) as connection:
+            connection.executemany(
+                """
+                INSERT INTO incidents
+                    (id, title, district, category, description, status, severity,
+                     is_verified, published_at, first_seen_at, last_seen_at)
+                VALUES (?, ?, ?, 'flood_rain', '', NULL, NULL, 0, ?, ?, ?)
+                """,
+                [
+                    (
+                        incident_id,
+                        title,
+                        district,
+                        published_at.isoformat(timespec="seconds"),
+                        timestamp,
+                        timestamp,
+                    )
+                    for incident_id, title, district, published_at in reports
+                ],
+            )
+            connection.execute(
+                """
+                INSERT INTO incidents
+                    (id, title, district, category, description, status, severity,
+                     is_verified, published_at, first_seen_at, last_seen_at)
+                VALUES ('undated-week', 'Undated Madurai report', 'Madurai', 'fire',
+                        '', NULL, NULL, 0, NULL, ?, ?)
+                """,
+                (timestamp, timestamp),
+            )
+
+        snapshot = incident_dashboard.dashboard_snapshot(self.database, now)
+        self.assertEqual(snapshot["reported_by_district_7d"], {"Madurai": 2, "Theni": 1})
+        self.assertEqual(snapshot["reported_incidents_7d"], 3)
+        self.assertEqual(
+            snapshot["reported_incidents_7d"],
+            sum(snapshot["reported_by_district_7d"].values()),
+        )
+        self.assertEqual(snapshot["reported_districts_7d"], 2)
 
     def test_boundary_validation_rejects_incomplete_feature_collection(self):
         with self.assertRaisesRegex(ValueError, "incomplete"):

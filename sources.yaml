@@ -223,6 +223,24 @@ sources:
     enabled: true
     approved_by: "User-specified source"
 
+  google_news_rss:
+    name: Google News RSS (Tamil Nadu incidents)
+    type: news_rss
+    url: https://news.google.com/rss/search
+    domains: [news.google.com]
+    evidence_level: reported_news
+    enabled: true
+    approved_by: "User-requested public news feed"
+
+  nominatim:
+    name: OpenStreetMap Nominatim
+    type: geocoding
+    url: https://nominatim.openstreetmap.org/search
+    domains: [nominatim.openstreetmap.org]
+    evidence_level: geocoding
+    enabled: true
+    approved_by: "User-requested public geocoder"
+
   tamil_nadu_district_boundaries:
     name: Tamil Nadu district boundaries (community GeoJSON)
     type: open_boundary
@@ -249,10 +267,10 @@ geography:
     Ariyalur: []
     Chengalpattu: []
     Chennai: []
-    Coimbatore: []
+    Coimbatore: [Pollachi]
     Cuddalore: []
     Dharmapuri: []
-    Dindigul: []
+    Dindigul: [Kodaikanal, Palani]
     Erode: []
     Kallakurichi: []
     Kancheepuram: [Kanchipuram]
@@ -263,7 +281,7 @@ geography:
     Mayiladuthurai: []
     Nagapattinam: []
     Namakkal: []
-    Nilgiris: [The Nilgiris, Nilgiri]
+    Nilgiris: [The Nilgiris, Nilgiri, Ooty, Udhagamandalam, Ootacamund]
     Perambalur: []
     Pudukkottai: []
     Ramanathapuram: []

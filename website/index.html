@@ -12,30 +12,32 @@
 <body>
   <a class="skip-link" href="#mainContent">Skip to main content</a>
 
-  <div class="government-bar">
+  <div class="government-bar" aria-hidden="true">
     <div class="page-width government-bar-inner">
-      <span class="government-mark" aria-hidden="true">TN</span>
-      <span>தமிழ்நாடு அரசு <span class="government-divider">|</span> Government of Tamil Nadu</span>
-      <span class="government-bar-right">District administration · Tamil Nadu</span>
+      <svg class="national-flag" viewBox="0 0 90 60" role="presentation">
+        <rect width="90" height="60" fill="#fff"></rect>
+        <path d="M0 0h90v20H0z" fill="#ff9933"></path>
+        <path d="M0 40h90v20H0z" fill="#138808"></path>
+        <circle cx="45" cy="30" r="9" fill="none" stroke="#000080" stroke-width="1.5"></circle>
+        <path d="M45 21v18m-9-9h18m-15.4-6.4 12.8 12.8m0-12.8L38.6 36.4m3-15.1 6.8 17.4m5.4-14.9-17.6 12.4m0-12.4 17.6 12.4m-17.6 0 17.6-12.4" fill="none" stroke="#000080" stroke-width="1"></path>
+      </svg>
+      <span class="government-wordmark">
+        <span lang="ta">தமிழ்நாடு அரசு</span>
+        <span>Government of Tamil Nadu</span>
+      </span>
     </div>
   </div>
 
   <header class="site-header">
     <div class="page-width site-header-inner">
-      <a class="brand" href="/" aria-label="Tamil Nadu District Intelligence home">
-        <span class="brand-seal" aria-hidden="true">
-          <svg viewBox="0 0 48 48" role="presentation">
-            <circle cx="24" cy="24" r="21"></circle>
-            <path d="M24 10v6m-8 3h16M18 20v8m12-8v8M14 30h20M12 35h24M19 18l5-4 5 4M20 24h8"></path>
-          </svg>
-        </span>
+      <div class="brand">
+        <img class="brand-emblem" src="/assets/tamil-nadu-emblem.png" alt="" width="92" height="92">
         <span class="brand-copy">
-          <strong>Tamil Nadu District Intelligence</strong>
-          <span>Collectorate situational awareness portal</span>
+          <strong lang="ta">தமிழ்நாடு அரசு</strong>
+          <span>Government of Tamil Nadu</span>
         </span>
-      </a>
+      </div>
       <div class="header-utility">
-        <span class="security-indicator"><span class="status-dot"></span> Secure access</span>
         <button class="button button-outline button-small" id="logoutButton" type="button" hidden>Sign out</button>
       </div>
     </div>
@@ -51,26 +53,27 @@
         <div class="login-intro">
           <p class="eyebrow eyebrow-light">DISTRICT ADMINISTRATION PORTAL</p>
           <h1>Situational awareness.<br><span>Informed response.</span></h1>
-          <p class="login-intro-copy">A single view of reported incidents, district information and approved public sources for Tamil Nadu.</p>
+          <p class="login-intro-copy">District information and public issue reporting for Tamil Nadu, with dedicated workspaces for residents and district officials.</p>
           <div class="login-assurance">
             <span class="assurance-icon" aria-hidden="true">✓</span>
-            <span>Access is restricted to authorised users</span>
+            <span>Secure, role-based access for residents and officials</span>
           </div>
         </div>
         <div class="login-card">
+          <div id="signInPanel">
           <div class="login-card-heading">
             <span class="login-lock" aria-hidden="true">
               <svg viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"></rect><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"></path></svg>
             </span>
             <div>
-              <p class="eyebrow">AUTHORISED ACCESS</p>
+              <p class="eyebrow">ACCOUNT ACCESS</p>
               <h2 id="loginTitle">Sign in to continue</h2>
             </div>
           </div>
-          <p class="login-card-copy">Use the account provided by your administrator.</p>
+          <p class="login-card-copy">Residents and Collectors sign in with their registered email. PA accounts can sign in after their district Collector approves the request.</p>
           <form id="loginForm">
-            <label for="username">Username</label>
-            <input id="username" name="username" autocomplete="username" required maxlength="120">
+            <label for="username">Username or email</label>
+            <input id="username" name="username" autocomplete="username" required maxlength="254">
             <label for="password">Password</label>
             <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="256">
             <p class="form-message" id="loginMessage" aria-live="polite"></p>
@@ -78,7 +81,105 @@
               Sign in <span aria-hidden="true">→</span>
             </button>
           </form>
-          <p class="login-help" id="loginSetupNote" hidden>Sign-in is not configured. Set the Collector credentials in <code>.env</code>; add separate PA credentials to enable the PA site.</p>
+          <p class="account-switch">New Collector? <button id="showRegistration" type="button">Create an account</button></p>
+          <p class="account-switch">PA? <button id="showPaRegistration" type="button">Request an account</button></p>
+          <p class="account-switch">Public resident? <button id="showPublicRegistration" type="button">Register here</button></p>
+          </div>
+          <section id="registrationPanel" aria-labelledby="registrationHeading" hidden>
+            <div class="login-card-heading">
+              <span class="login-lock" aria-hidden="true">＋</span>
+              <div>
+                <p class="eyebrow">COLLECTOR ACCOUNT</p>
+                <h2 id="registrationHeading">Create your account</h2>
+              </div>
+            </div>
+            <p class="login-card-copy">Register your contact details and city, then continue to the Collector dashboard.</p>
+            <form id="registrationForm">
+              <label for="collectorFullName">Name</label>
+              <input id="collectorFullName" name="full_name" autocomplete="name" required maxlength="120">
+              <label for="collectorEmail">Email address</label>
+              <input id="collectorEmail" name="email" type="email" autocomplete="email" required maxlength="254">
+              <label for="collectorPhone">Phone number</label>
+              <input id="collectorPhone" name="phone" type="tel" autocomplete="tel" required maxlength="32">
+              <label for="collectorCity">City / district</label>
+              <select id="collectorCity" name="city" required>
+                <option value="">Choose a Tamil Nadu district</option>
+              </select>
+              <label for="collectorPassword">Create password</label>
+              <input id="collectorPassword" name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="256">
+              <label for="collectorPasswordConfirmation">Confirm password</label>
+              <input id="collectorPasswordConfirmation" name="password_confirmation" type="password" autocomplete="new-password" required minlength="12" maxlength="256">
+              <p class="form-message" id="registrationMessage" aria-live="polite"></p>
+              <button class="button button-primary button-wide" id="registerButton" type="submit">Register and continue</button>
+            </form>
+            <p class="account-switch">Already registered? <button id="showSignIn" type="button">Sign in</button></p>
+          </section>
+          <section id="paRegistrationPanel" aria-labelledby="paRegistrationHeading" hidden>
+            <div class="login-card-heading">
+              <span class="login-lock" aria-hidden="true">＋</span>
+              <div>
+                <p class="eyebrow">PERSONAL ASSISTANT ACCOUNT</p>
+                <h2 id="paRegistrationHeading">Request PA access</h2>
+              </div>
+            </div>
+            <p class="login-card-copy">A Collector registered for your district must accept your request before you can sign in. District claims are not independently verified.</p>
+            <form id="paRegistrationForm">
+              <label for="paFullName">Name</label>
+              <input id="paFullName" name="full_name" autocomplete="name" required maxlength="120">
+              <label for="paEmail">Email address</label>
+              <input id="paEmail" name="email" type="email" autocomplete="email" required maxlength="254">
+              <label for="paPhone">Phone number</label>
+              <input id="paPhone" name="phone" type="tel" autocomplete="tel" required maxlength="32">
+              <label for="paCity">District</label>
+              <select id="paCity" name="city" required>
+                <option value="">Choose a Tamil Nadu district</option>
+              </select>
+              <label for="paPassword">Create password</label>
+              <input id="paPassword" name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="256">
+              <label for="paPasswordConfirmation">Confirm password</label>
+              <input id="paPasswordConfirmation" name="password_confirmation" type="password" autocomplete="new-password" required minlength="12" maxlength="256">
+              <p class="form-message" id="paRegistrationMessage" aria-live="polite"></p>
+              <button class="button button-primary button-wide" id="paRegisterButton" type="submit">Submit approval request</button>
+            </form>
+            <p class="account-switch">Already have access? <button id="showSignInFromPa" type="button">Sign in</button></p>
+          </section>
+            <section id="publicRegistrationPanel" aria-labelledby="publicRegistrationHeading" hidden>
+              <div class="login-card-heading">
+                <span class="login-lock" aria-hidden="true">＋</span>
+                <div>
+                  <p class="eyebrow">PUBLIC ACCOUNT</p>
+                  <h2 id="publicRegistrationHeading">Create a resident account</h2>
+                </div>
+              </div>
+              <p class="login-card-copy">Register your contact details and district to report and track local issues.</p>
+              <form id="publicRegistrationForm">
+                <label for="publicFullName">Name</label>
+                <input id="publicFullName" name="full_name" autocomplete="name" required maxlength="120">
+                <label for="publicAge">Age</label>
+                <input id="publicAge" name="age" type="number" min="1" max="120" step="1" required>
+                <label for="publicEmail">Email address</label>
+                <input id="publicEmail" name="email" type="email" autocomplete="email" required maxlength="254">
+                <label for="publicPhone">Phone number</label>
+                <input id="publicPhone" name="phone" type="tel" autocomplete="tel" required maxlength="32">
+                <label for="publicDistrict">District</label>
+                <select id="publicDistrict" name="district" required>
+                  <option value="">Choose a Tamil Nadu district</option>
+                </select>
+                <label for="publicArea">Living area</label>
+                <input id="publicArea" name="area" autocomplete="address-level3" required maxlength="160" placeholder="Area, neighbourhood or locality">
+                <label for="publicPassword">Create password</label>
+                <input id="publicPassword" name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="256">
+                <label for="publicPasswordConfirmation">Confirm password</label>
+                <input id="publicPasswordConfirmation" name="password_confirmation" type="password" autocomplete="new-password" required minlength="12" maxlength="256">
+                <p class="form-message" id="publicRegistrationMessage" aria-live="polite"></p>
+                <button class="button button-primary button-wide" id="publicRegisterButton" type="submit">Register and continue</button>
+              </form>
+              <p class="account-switch">Already registered? <button id="showSignInFromPublic" type="button">Sign in</button></p>
+            </section>
+          <p class="login-help" id="loginSetupNote" hidden>Sign-in is not configured. Set Collector or PA credentials in <code>.env</code>, or configure <code>DATABASE_URL</code> for account registration.</p>
+          <p class="login-help" id="registrationSetupNote" hidden>Collector registration requires a PostgreSQL connection. Set <code>DATABASE_URL</code> in <code>.env</code>.</p>
+          <p class="login-help" id="paRegistrationSetupNote" hidden>PA registration requires a PostgreSQL connection. Set <code>DATABASE_URL</code> in <code>.env</code>.</p>
+            <p class="login-help" id="publicRegistrationSetupNote" hidden>Public registration requires a PostgreSQL connection. Set <code>DATABASE_URL</code> in <code>.env</code>.</p>
           <div class="login-card-footer"><span class="mini-shield" aria-hidden="true">◆</span> Your session is protected with a secure, HttpOnly cookie.</div>
         </div>
       </div>
@@ -87,14 +188,21 @@
     <div class="dashboard-view" id="dashboardView" hidden>
       <div class="portal-ribbon">
         <div class="page-width portal-ribbon-inner">
+          <button class="workspace-menu-button" id="workspaceMenuButton" type="button" aria-label="Open workspace menu" aria-controls="siteSidebar" aria-expanded="false">
+            <span aria-hidden="true">☰</span>
+          </button>
           <span><span class="ribbon-dot"></span> DISTRICT INTELLIGENCE PORTAL</span>
           <span id="currentDate">Tamil Nadu · India</span>
         </div>
       </div>
 
       <div class="page-width portal-layout">
-        <aside class="site-sidebar" aria-label="Site navigation">
-          <p class="sidebar-label">WORKSPACE</p>
+        <button class="sidebar-backdrop" id="sidebarBackdrop" type="button" aria-label="Close workspace menu" hidden></button>
+        <aside class="site-sidebar" id="siteSidebar" aria-label="Workspace menu" hidden>
+          <div class="sidebar-heading">
+            <p class="sidebar-label">WORKSPACE</p>
+            <button class="sidebar-close-button" id="closeWorkspaceMenu" type="button" aria-label="Close workspace menu">×</button>
+          </div>
           <button class="site-switch-button is-active" id="collectorSiteButton" type="button" aria-current="page">
             <span class="site-switch-icon" aria-hidden="true">⌂</span>
             <span>Collector site<small>Daily brief &amp; district intelligence</small></span>
@@ -112,22 +220,70 @@
         </aside>
 
         <div class="dashboard-shell">
+          <div id="publicWorkspace" hidden>
+            <section class="page-heading" aria-labelledby="publicHeading">
+              <div>
+                <p class="eyebrow">RESIDENT ISSUE PORTAL</p>
+                <h1 id="publicHeading">Report a local issue</h1>
+                <p class="page-subtitle" id="publicDistrictSummary">Your reports are routed to your registered district.</p>
+              </div>
+            </section>
+            <div class="notice notice-caution" role="note">
+              <span class="notice-icon" aria-hidden="true">i</span>
+              <p>Reports are shared with your district Collector and are not an emergency service. Similar open reports from the same area and department are grouped together.</p>
+            </div>
+            <div class="notice notice-error" id="publicIssueError" role="alert" hidden></div>
+            <div class="notice notice-success" id="publicIssueMessage" role="status" hidden></div>
+            <div class="public-workspace-panels">
+              <section class="task-editor-card public-issue-form-card" aria-labelledby="publicIssueFormHeading">
+                <div class="task-editor-heading">
+                  <div>
+                    <p class="eyebrow">NEW COMMUNITY REPORT</p>
+                    <h2 id="publicIssueFormHeading">Describe the issue</h2>
+                  </div>
+                </div>
+                <form id="publicIssueForm">
+                  <label for="publicIssueArea">Area where the issue is located</label>
+                  <input id="publicIssueArea" name="area_name" required maxlength="160" placeholder="Area or neighbourhood">
+                  <label for="publicIssueDescription">What is the issue?</label>
+                  <textarea id="publicIssueDescription" name="description" rows="4" maxlength="5000" required placeholder="Describe what is happening and where it affects the community…"></textarea>
+                  <p class="public-issue-category-preview" id="publicIssueCategoryPreview" aria-live="polite" hidden></p>
+                  <p class="task-form-message" id="publicIssueFormMessage" aria-live="polite"></p>
+                  <div class="task-form-actions">
+                    <button class="button button-primary" id="submitPublicIssue" type="submit">Submit issue</button>
+                  </div>
+                </form>
+              </section>
+              <section class="public-user-issues" aria-labelledby="myPublicIssuesHeading">
+                <div class="compact-section-heading">
+                  <div>
+                    <p class="eyebrow">YOUR REPORTS</p>
+                    <h2 id="myPublicIssuesHeading">Your reports</h2>
+                  </div>
+                  <button class="button button-secondary" id="refreshPublicIssues" type="button">Refresh</button>
+                </div>
+                <div class="public-issue-list" id="publicUserIssueList" aria-live="polite">
+                  <p class="empty-state">Loading your reports…</p>
+                </div>
+              </section>
+            </div>
+          </div>
+
           <div id="collectorWorkspace">
             <nav class="section-nav" aria-label="Main navigation">
               <a class="section-nav-link is-current" href="#overview">Overview</a>
               <a class="section-nav-link" href="#districts">District situation</a>
               <a class="section-nav-link" href="#assistant">Intelligence assistant</a>
-              <a class="section-nav-link" href="#sources">Sources &amp; index</a>
+              <a class="section-nav-link" href="#knowledge-index">Knowledge index</a>
             </nav>
 
-          <section class="page-heading" id="overview">
+        <section class="page-heading" id="overview" aria-labelledby="collectorGreeting">
           <div>
-            <p class="eyebrow">STATEWIDE SITUATION</p>
-            <h1>District intelligence dashboard</h1>
-            <p class="page-subtitle">A current view of reported information across Tamil Nadu.</p>
+            <h1 id="collectorGreeting" hidden></h1>
           </div>
           <button class="button button-primary" id="refreshButton" type="button">
-            <span class="refresh-icon" aria-hidden="true">↻</span> Refresh incident data
+            <span class="refresh-icon" aria-hidden="true">↻</span>
+            <span class="refresh-button-label">Refresh incident data</span>
           </button>
         </section>
 
@@ -137,6 +293,28 @@
         </div>
         <div class="notice notice-error" id="pageError" role="alert" hidden></div>
         <div class="notice notice-success" id="refreshMessage" role="status" hidden></div>
+
+        <div class="collector-launch-grid">
+          <section class="minutes-launch-card" aria-labelledby="collectorMinutesCardHeading">
+            <div class="minutes-launch-icon" aria-hidden="true">▤</div>
+            <div>
+              <p class="eyebrow">MEETING RECORDS</p>
+              <h2 id="collectorMinutesCardHeading">Minutes of Meeting</h2>
+              <p>Ask questions about information uploaded from previous meetings.</p>
+            </div>
+            <button class="button button-secondary" id="openMeetingMinutes" type="button">Open</button>
+          </section>
+
+          <section class="minutes-launch-card public-issues-launch-card" aria-labelledby="collectorPublicIssuesHeading">
+            <div class="minutes-launch-icon" aria-hidden="true">◎</div>
+            <div>
+              <p class="eyebrow">COMMUNITY REPORTS</p>
+              <h2 id="collectorPublicIssuesHeading">Public issues</h2>
+              <p>Review the category breakdown and open reports for your district.</p>
+            </div>
+            <button class="button button-secondary" id="openCollectorPublicIssues" type="button">Open</button>
+          </section>
+        </div>
 
         <section class="today-task-card" aria-labelledby="todayTasksHeading">
           <div class="task-card-heading">
@@ -155,28 +333,58 @@
 
         <section class="metric-grid" aria-label="Statewide summary">
           <article class="metric-card">
-            <span class="metric-label">Reported incidents <span class="metric-period">30 days</span></span>
+            <span class="metric-label">Reported incidents <span class="metric-period">Past 7 days</span></span>
             <strong class="metric-value" id="metricReported">—</strong>
-            <span class="metric-caption" id="metricReportedCaption">Deduplicated reports in the database</span>
+            <span class="metric-caption" id="metricReportedCaption">Loading your district's incident data…</span>
             <span class="metric-mark metric-mark-blue" aria-hidden="true">▤</span>
           </article>
-          <article class="metric-card">
-            <span class="metric-label">Emerging issue categories</span>
-            <strong class="metric-value" id="metricEmerging">—</strong>
-            <span class="metric-caption" id="metricEmergingCaption">Compared with the preceding 7 days</span>
-            <span class="metric-mark metric-mark-teal" aria-hidden="true">↗</span>
-          </article>
-          <article class="metric-card">
-            <span class="metric-label">Pending actions</span>
-            <strong class="metric-value metric-value-text" id="metricActions">Data unavailable</strong>
-            <span class="metric-caption">No connected action-tracking system</span>
-            <span class="metric-mark metric-mark-gray" aria-hidden="true">✓</span>
+          <article class="metric-card incident-category-card" aria-labelledby="incidentCategoryHeading">
+            <div class="incident-category-heading">
+              <div>
+                <span class="metric-label">Incident categories</span>
+                <h2 id="incidentCategoryHeading">District categories</h2>
+              </div>
+              <span class="metric-period">Past 7 days</span>
+            </div>
+            <div class="incident-category-summary">
+              <div
+                class="incident-category-pie"
+                id="incidentCategoryPie"
+                role="img"
+                aria-label="Incident categories are loading"
+              ></div>
+              <ul
+                class="incident-category-legend"
+                id="incidentCategoryLegend"
+                aria-label="Incident counts by category"
+              >
+                <li class="metric-category-empty">Loading incident data…</li>
+              </ul>
+            </div>
           </article>
           <article class="metric-card">
             <span class="metric-label">Data freshness</span>
             <strong class="metric-value metric-value-text" id="metricFreshness">Unknown</strong>
             <span class="metric-caption" id="metricFreshnessCaption">Last successful source ingestion</span>
             <span class="metric-mark metric-mark-purple" aria-hidden="true">◷</span>
+          </article>
+          <article class="metric-card district-count-card" aria-labelledby="districtIncidentCountHeading">
+            <div class="district-count-heading">
+              <div>
+                <span class="metric-label">District-wise incident count</span>
+                <h2 id="districtIncidentCountHeading">Reported incidents by district</h2>
+                <p class="metric-caption" id="districtIncidentCountCaption">
+                  Counts use the same past-7-day incident data shown on the map.
+                </p>
+              </div>
+              <div class="district-count-total" aria-live="polite">
+                <strong id="districtIncidentTotal">—</strong>
+                <span id="districtIncidentTotalCaption">incidents across Tamil Nadu</span>
+              </div>
+            </div>
+            <ol class="district-count-chart" id="districtIncidentChart" aria-label="Past 7-day incident counts by district">
+              <li class="empty-state">Loading district incident counts…</li>
+            </ol>
           </article>
         </section>
 
@@ -215,16 +423,26 @@
                   <h3>Tamil Nadu districts</h3>
                   <span id="mapSource">Loading district boundary data…</span>
                 </div>
-                <span class="map-badge">38 districts</span>
+                <div class="map-badges">
+                  <span class="map-badge">38 districts</span>
+                  <span class="map-last-updated" id="mapLastUpdated">Last updated: —</span>
+                </div>
               </div>
               <div class="map-stage" id="mapStage">
                 <svg id="districtMap" viewBox="0 0 640 700" role="img" aria-label="Select a district on the Tamil Nadu map"></svg>
+                <aside class="map-incident-popup" id="mapIncidentPopup" role="dialog" aria-label="Incident details" hidden>
+                  <button class="map-incident-popup-close" id="closeMapIncidentPopup" type="button" aria-label="Close incident details">×</button>
+                  <h4 id="mapIncidentPopupTitle"></h4>
+                  <p id="mapIncidentPopupCategory"></p>
+                  <p id="mapIncidentPopupPlace"></p>
+                  <a id="mapIncidentPopupSource" target="_blank" rel="noopener noreferrer">Open source report</a>
+                </aside>
                 <div class="map-loading" id="mapLoading" role="status">Loading district boundaries…</div>
               </div>
               <div class="map-legend">
                 <span class="legend-selection-swatch" aria-hidden="true"></span>
                 Selected district has a navy outline
-                <span class="legend-note">Fill shows the most frequent reported category, not verified active status.</span>
+                <span class="legend-note">Counts show deduplicated reports published in the past 7 days; reports are unverified.</span>
               </div>
               <ul id="mapCategoryLegend" class="map-category-legend" aria-label="Incident category color key"></ul>
               <p class="map-disclaimer" id="mapDisclaimer">Boundary source and vintage are shown after the map loads. Verify community boundary data before official decisions.</p>
@@ -272,7 +490,7 @@
             <div>
               <p class="eyebrow">ASK THE INTELLIGENCE ASSISTANT</p>
               <h2 id="assistantHeading">Research with source context</h2>
-              <p>Answers use approved indexed pages and ingested incident reports. Review cited sources before acting.</p>
+              <p>Answers prioritize official information and show only the most relevant sources.</p>
             </div>
             <span class="assistant-availability"><span class="status-dot status-dot-green"></span> Evidence-led responses</span>
           </div>
@@ -331,14 +549,9 @@
                 <button class="suggestion" type="button">What emergency helpline numbers are available?</button>
                 <button class="suggestion" type="button">What weather warnings has IMD issued for Madurai?</button>
                 <button class="suggestion" type="button">Show the latest commodity prices and arrivals in Madurai</button>
-                <p class="suggestion-note">Live operational feeds may not be configured. Check each answer's sources and limitations.</p>
+                <p class="suggestion-note">Answers use available official data and clearly label reported, unverified information.</p>
               </div>
-              <div class="source-register-card" id="sources">
-                <div class="aside-card-heading"><span class="aside-icon aside-icon-navy" aria-hidden="true">▤</span><h3>Approved source register</h3></div>
-                <p class="aside-description">Configured public sources and their evidence classifications.</p>
-                <div id="sourceList" class="source-list"><p class="empty-note">Loading source register…</p></div>
-              </div>
-              <div class="index-card">
+              <div class="index-card" id="knowledge-index">
                 <div class="aside-card-heading"><span class="aside-icon aside-icon-green" aria-hidden="true">⌕</span><h3>Local knowledge index</h3></div>
                 <p id="indexSummary" class="aside-description">Checking index status…</p>
                 <p id="indexMessage" class="index-message" aria-live="polite"></p>
@@ -347,6 +560,49 @@
               </div>
             </aside>
           </div>
+        </section>
+
+        <section class="pa-approval-card" id="paApprovalCard" aria-labelledby="paApprovalHeading" hidden>
+          <div class="compact-section-heading">
+            <div>
+              <p class="eyebrow">PA ACCESS</p>
+              <h2 id="paApprovalHeading">PA registration requests</h2>
+              <p class="page-subtitle" id="paApprovalDistrict"></p>
+              <p class="page-subtitle">Requests are visible to Collector accounts registered for this district.</p>
+            </div>
+            <button class="button button-secondary" id="refreshPaRequests" type="button">Refresh</button>
+          </div>
+          <p class="form-message" id="paApprovalMessage" aria-live="polite" hidden></p>
+          <div class="pa-approval-list" id="paApprovalList" aria-live="polite"></div>
+        </section>
+
+        <section class="content-section assistant-evaluation-section" id="assistantEvaluation" aria-labelledby="assistantEvaluationHeading">
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">ASSISTANT QUALITY CHECK</p>
+              <h2 id="assistantEvaluationHeading">AI answer evaluation</h2>
+              <p>Automated estimates over the past 30 days, comparing Collector assistant answers with the evidence retrieved for each question.</p>
+            </div>
+            <span class="evaluation-count" id="evaluationCount" aria-live="polite">Loading evaluation results…</span>
+          </div>
+          <div class="evaluation-grid" aria-live="polite">
+            <article class="evaluation-metric evaluation-accuracy">
+              <span class="evaluation-label">Answer accuracy</span>
+              <strong class="evaluation-value" id="evaluationAccuracy">—</strong>
+              <span class="evaluation-description">Evidence-supported factual content</span>
+            </article>
+            <article class="evaluation-metric evaluation-relevance">
+              <span class="evaluation-label">Answer relevance</span>
+              <strong class="evaluation-value" id="evaluationRelevance">—</strong>
+              <span class="evaluation-description">Directness and coverage of the question</span>
+            </article>
+            <article class="evaluation-metric evaluation-hallucination">
+              <span class="evaluation-label">Hallucination rate</span>
+              <strong class="evaluation-value" id="evaluationHallucination">—</strong>
+              <span class="evaluation-description">Factual claims unsupported by retrieved evidence</span>
+            </article>
+          </div>
+          <p class="evaluation-note" id="evaluationNote" aria-live="polite">Scores are estimates from the configured Groq model, not human-verified ground truth. Questions and answers are not stored with these metrics.</p>
         </section>
 
         <footer class="site-footer">
@@ -360,7 +616,73 @@
         </footer>
           </div>
 
+          <section class="meeting-minutes-page" id="collectorMinutesPage" aria-labelledby="collectorMinutesHeading" hidden>
+            <div class="page-heading">
+              <div>
+                <p class="eyebrow">PREVIOUS MEETING RECORDS</p>
+                <h1 id="collectorMinutesHeading">Minutes of Meeting</h1>
+                <p class="page-subtitle">Choose the meeting date first, then ask about the uploaded information.</p>
+              </div>
+              <button class="button button-outline" id="backToCollector" type="button">Back to Collector site</button>
+            </div>
+            <div class="notice notice-error" id="meetingChatError" role="alert" hidden></div>
+            <section class="chat-card minutes-chat-card" aria-label="Meeting minutes chat">
+              <div class="minutes-chat-messages" id="meetingChatMessages" aria-live="polite">
+                <p class="empty-state">Select a meeting date and ask a question to search uploaded minutes.</p>
+              </div>
+              <form id="meetingChatForm" class="minutes-chat-form">
+                <label for="meetingQueryDate">Meeting date</label>
+                <input id="meetingQueryDate" name="meeting_date" type="date" required>
+                <label for="meetingQuestion">Question about the meeting</label>
+                <textarea id="meetingQuestion" name="question" rows="3" maxlength="4000" placeholder="Ask about a department, query, decision, or follow-up…" required></textarea>
+                <div class="minutes-chat-actions">
+                  <p class="minutes-chat-status" id="meetingChatStatus" aria-live="polite"></p>
+                  <button class="button button-primary" id="askMeetingQuestion" type="submit">Ask</button>
+                </div>
+              </form>
+            </section>
+          </section>
+
+          <section class="collector-public-issues-page" id="collectorPublicIssuesPage" aria-labelledby="collectorPublicIssuesPageHeading" hidden>
+            <div class="page-heading">
+              <div>
+                <p class="eyebrow">COMMUNITY REPORTS</p>
+                <h1 id="collectorPublicIssuesPageHeading" tabindex="-1">Public issues</h1>
+                <p class="page-subtitle" id="collectorPublicIssuesDistrict"></p>
+              </div>
+              <button class="button button-outline" id="backFromCollectorPublicIssues" type="button">Back to Collector site</button>
+            </div>
+            <div class="notice notice-error" id="collectorPublicIssuesError" role="alert" hidden></div>
+            <div class="public-issues-card">
+              <div class="compact-section-heading">
+                <div>
+                  <p class="eyebrow">DISTRICT ISSUE SUMMARY</p>
+                  <h2>Open community reports</h2>
+                </div>
+                <button class="button button-secondary" id="refreshCollectorPublicIssues" type="button">Refresh</button>
+              </div>
+              <div class="public-issue-kpis">
+                <article class="public-issue-kpi public-issue-category-kpi">
+                  <h3>Open issues by category</h3>
+                  <div class="public-category-summary">
+                    <div class="public-issue-pie" id="publicIssuePie" role="img" aria-label="No open issues"></div>
+                    <ul class="public-issue-legend" id="publicIssueLegend"></ul>
+                  </div>
+                </article>
+                <article class="public-issue-kpi public-issue-total-kpi">
+                  <span class="metric-label">Total open issues</span>
+                  <strong class="metric-value" id="publicIssueOpenCount">0</strong>
+                  <span class="metric-caption">Resolved issues are excluded from this total.</span>
+                </article>
+              </div>
+              <div class="public-issue-list" id="collectorPublicIssueList" aria-live="polite">
+                <p class="empty-state">Open this page to load district issues.</p>
+              </div>
+            </div>
+          </section>
+
           <section class="pa-workspace" id="paWorkspace" aria-labelledby="paHeading" hidden>
+            <div id="paHome">
             <div class="page-heading pa-page-heading">
               <div>
                 <p class="eyebrow">PERSONAL ASSISTANT WORKSPACE</p>
@@ -373,6 +695,15 @@
               <span class="notice-icon" aria-hidden="true">i</span>
               <p>Tasks saved here appear in the Collector site immediately. Dates use India Standard Time.</p>
             </div>
+            <section class="minutes-launch-card" aria-labelledby="paMinutesCardHeading">
+              <div class="minutes-launch-icon" aria-hidden="true">↑</div>
+              <div>
+                <p class="eyebrow">MEETING RECORDS</p>
+                <h2 id="paMinutesCardHeading">Upload minutes of meeting</h2>
+                <p>Save a previous meeting's department information for the Collector to search.</p>
+              </div>
+              <button class="button button-secondary" id="openMeetingUpload" type="button">Open</button>
+            </section>
             <div class="notice notice-error" id="taskPageError" role="alert" hidden></div>
             <section class="task-editor-card" aria-labelledby="taskEditorHeading">
               <div class="task-editor-heading">
@@ -420,6 +751,49 @@
               </div>
               <p class="prototype-note">Prototype for administrative task coordination. Confirm assignments and deadlines with the Collectorate.</p>
             </footer>
+            </div>
+
+            <section class="meeting-upload-page" id="paMeetingUploadPage" aria-labelledby="paMinutesHeading" hidden>
+              <div class="page-heading pa-page-heading">
+                <div>
+                  <p class="eyebrow">PERSONAL ASSISTANT WORKSPACE</p>
+                  <h1 id="paMinutesHeading">Upload minutes of meeting</h1>
+                  <p class="page-subtitle">Add the meeting date, department, and its queries or information.</p>
+                </div>
+                <button class="button button-outline" id="backToPaWorkspace" type="button">Back to PA site</button>
+              </div>
+              <div class="notice notice-error" id="meetingUploadError" role="alert" hidden></div>
+              <div class="notice notice-success" id="meetingUploadSuccess" role="status" hidden></div>
+              <section class="task-editor-card minutes-upload-card" aria-labelledby="meetingUploadFormHeading">
+                <div class="task-editor-heading">
+                  <div>
+                    <p class="eyebrow">PREVIOUS MEETING</p>
+                    <h2 id="meetingUploadFormHeading">Meeting information</h2>
+                  </div>
+                  <span class="task-window-label">Saved for semantic search</span>
+                </div>
+                <form id="meetingUploadForm">
+                  <div class="minutes-upload-fields">
+                    <label for="meetingUploadDate">
+                      Date of the meeting
+                      <input id="meetingUploadDate" name="meeting_date" type="date" required>
+                    </label>
+                    <label for="meetingDepartment">
+                      Department name
+                      <input id="meetingDepartment" name="department" type="text" maxlength="200" placeholder="For example, Revenue Department" required>
+                    </label>
+                    <label for="meetingInformation">
+                      Queries and information about the department
+                      <textarea id="meetingInformation" name="information" rows="9" maxlength="20000" placeholder="Enter the questions raised, responses, decisions, and follow-up information from the meeting…" required></textarea>
+                    </label>
+                  </div>
+                  <div class="minutes-chat-actions">
+                    <p class="minutes-chat-status">The Collector can retrieve these notes by meeting date and question.</p>
+                    <button class="button button-primary" id="uploadMeetingMinutes" type="submit">Upload</button>
+                  </div>
+                </form>
+              </section>
+            </section>
           </section>
         </div>
       </div>

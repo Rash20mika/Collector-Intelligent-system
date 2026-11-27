@@ -4,6 +4,8 @@ pyyaml
 python-dotenv
 langchain
 langchain-groq
+groq>=0.30.0,<1.0.0
 truststore
 numpy
 fastembed
+psycopg[binary]>=3.2,<4

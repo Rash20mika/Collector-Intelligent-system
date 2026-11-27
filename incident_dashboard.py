@@ -268,6 +268,7 @@ def initialize_database(path: str) -> None:
                 relevance_score REAL,
                 factual_claims INTEGER,
                 unsupported_claims INTEGER,
+                missing_claims INTEGER,
                 evaluator_model TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 completed_at TEXT,
@@ -292,6 +293,16 @@ def initialize_database(path: str) -> None:
                 ON assistant_answer_evaluations (collector_id, created_at);
             """
         )
+        evaluation_columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(assistant_answer_evaluations)"
+                )
+        }
+        if "missing_claims" not in evaluation_columns:
+                connection.execute(
+                    "ALTER TABLE assistant_answer_evaluations ADD COLUMN missing_claims INTEGER"
+                )
 
 
 def record_ingestion_run(

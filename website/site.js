@@ -20,12 +20,23 @@ let collectorRegistrationAvailable = false;
 let paRegistrationAvailable = false;
 let publicRegistrationAvailable = false;
 let currentCollectorProfile = null;
+let currentPaProfile = null;
 let currentPublicProfile = null;
+const makkalMitraHistory = [];
+let makkalMitraGeneration = 0;
+let makkalMitraBusy = false;
+let makkalMitraRecorder = null;
+let makkalMitraVoiceStream = null;
+let makkalMitraRecordedChunks = [];
+let makkalMitraVoiceCancelled = false;
 let paRequestRefreshTimer = null;
 let assistantEvaluationRefreshTimer = null;
 let editingTaskId = null;
 let mediaRecorder = null;
 let recordedChunks = [];
+let publicIssueMediaRecorder = null;
+let publicIssueRecordedChunks = [];
+let publicIssueVoiceBusy = false;
 let mapFeatures = [];
 let mapProject = null;
 let mapDistrictData = new Map();
@@ -124,9 +135,17 @@ async function api(path, options = {}) {
 
 function showLogin() {
   setWorkspaceSidebarOpen(false);
+  setMakkalMitraOpen(false);
+  if (makkalMitraRecorder?.state === "recording") {
+    makkalMitraVoiceCancelled = true;
+    makkalMitraRecorder.stop();
+  }
+  makkalMitraVoiceStream?.getTracks().forEach((track) => track.stop());
+  resetMakkalMitraConversation();
   loginView.hidden = false;
   dashboardView.hidden = true;
   logoutButton.hidden = true;
+  document.querySelector("#makkalMitraLauncher").hidden = true;
   if (paRequestRefreshTimer !== null) {
     window.clearInterval(paRequestRefreshTimer);
     paRequestRefreshTimer = null;
@@ -141,6 +160,7 @@ function showDashboard() {
   loginView.hidden = true;
   dashboardView.hidden = false;
   logoutButton.hidden = false;
+  document.querySelector("#makkalMitraLauncher").hidden = false;
   document.querySelector("#currentDate").textContent = new Intl.DateTimeFormat("en-IN", {
     dateStyle: "long",
     timeZone: "Asia/Kolkata",
@@ -161,6 +181,48 @@ function setWorkspaceSidebarOpen(isOpen, restoreFocus = false) {
   }
 }
 
+function setMakkalMitraOpen(isOpen, restoreFocus = false) {
+  const panel = document.querySelector("#makkalMitraPanel");
+  const launcher = document.querySelector("#makkalMitraLauncher");
+  panel.hidden = !isOpen;
+  launcher.setAttribute("aria-expanded", String(isOpen));
+  launcher.setAttribute(
+    "aria-label",
+    isOpen ? "Close Makkal Mitra assistant" : "Open Makkal Mitra assistant",
+  );
+  if (isOpen) document.querySelector("#makkalMitraQuestion").focus();
+  else if (restoreFocus && !launcher.hidden) launcher.focus();
+}
+
+function resetMakkalMitraConversation() {
+  makkalMitraGeneration += 1;
+  makkalMitraBusy = false;
+  makkalMitraHistory.length = 0;
+  document.querySelector("#makkalMitraMessages").replaceChildren(
+    makeText(
+      "Vanakkam! Ask about the portal or tell me which page to open. You can type or use voice in English or Tamil. I can navigate and answer questions, but I will not submit or change records.",
+      "makkal-mitra-welcome",
+    ),
+  );
+  setNotice(document.querySelector("#makkalMitraStatus"), "", false);
+}
+
+function showCollectorWorkspacePage(pageId, focusSelector) {
+  const pageIds = [
+    "collectorAssistantPage",
+    "collectorMinutesPage",
+    "collectorPublicIssuesPage",
+  ];
+  document.querySelector("#collectorWorkspace").hidden = true;
+  for (const id of pageIds) {
+    document.querySelector(`#${id}`).hidden = id !== pageId;
+  }
+  document.querySelector(focusSelector).focus();
+  if (pageId === "collectorAssistantPage") {
+    void loadAssistantEvaluationMetrics();
+  }
+}
+
 async function showSite(site) {
   const canOpenPaSite = currentRole === "pa";
   if (site === "pa" && !canOpenPaSite) {
@@ -176,6 +238,7 @@ async function showSite(site) {
   const paSelected = site === "pa";
   document.querySelector("#collectorWorkspace").hidden = paSelected;
   document.querySelector("#publicWorkspace").hidden = true;
+  document.querySelector("#collectorAssistantPage").hidden = true;
   document.querySelector("#collectorMinutesPage").hidden = true;
   document.querySelector("#collectorPublicIssuesPage").hidden = true;
   document.querySelector("#paWorkspace").hidden = !paSelected;
@@ -195,9 +258,186 @@ async function showSite(site) {
   else await taskLoad;
 }
 
+function getMakkalMitraNavigationAction(question) {
+  const canNavigate = /\b(?:open|show|go to|navigate to|take me to|visit|bring up)\b/i.test(question)
+    || /(?:திற|காட்டு|செல்|போ)/.test(question);
+  if (!canNavigate) return null;
+  if (/\b(?:public\s+(?:issue|issues|complaint|complaints|report|reports)|issue\s+(?:page|form|reporting))\b/i.test(question)
+    || /(?:பொது\s*புகார்|பொது\s*பிரச்சனை|பொது\s*பிரச்சினை)/.test(question)) {
+    return "issues";
+  }
+  if (/\b(?:meeting|minutes|meeting records|meeting minutes)\b/i.test(question)
+    || /(?:கூட்ட.*குறிப்பு|கூட்ட.*நிமிடம்)/.test(question)) {
+    return "minutes";
+  }
+  if (/\b(?:intelligent assistant|ai assistant|assistant page)\b/i.test(question)
+    || /(?:உதவியாளர்)/.test(question)) {
+    return "assistant";
+  }
+  if (/\b(?:tasks?|schedule|task board)\b/i.test(question)
+    || /(?:பணிகள்|அட்டவணை)/.test(question)) {
+    return "tasks";
+  }
+  if (/\b(?:dashboard|home|overview)\b/i.test(question)
+    || /(?:முகப்பு|டாஷ்போர்டு)/.test(question)) {
+    return "home";
+  }
+  return null;
+}
+
+async function navigateMakkalMitra(action) {
+  if (action === "issues") {
+    if (currentRole === "public") {
+      document.querySelector("#publicIssueArea").focus();
+      document.querySelector("#publicIssueArea").scrollIntoView({ behavior: "smooth", block: "center" });
+      return "Opened your public issue form. Review your details before submitting.";
+    }
+    if (currentRole === "collector") {
+      showCollectorWorkspacePage(
+        "collectorPublicIssuesPage",
+        "#collectorPublicIssuesPageHeading",
+      );
+      await loadCollectorPublicIssues();
+      return "Opened the Collector public issues page.";
+    }
+    return "The public issues page is available to public residents and Collectors, not PA accounts.";
+  }
+  if (action === "minutes") {
+    if (currentRole === "collector") {
+      showCollectorWorkspacePage("collectorMinutesPage", "#collectorMinutesHeading");
+      document.querySelector("#meetingQueryDate").focus();
+      return "Opened the meeting minutes search page.";
+    }
+    if (currentRole === "pa") {
+      document.querySelector("#openMeetingUpload").click();
+      return "Opened the PA meeting minutes upload page.";
+    }
+    return "Meeting minutes are available in the Collector and PA workspaces.";
+  }
+  if (action === "assistant") {
+    if (currentRole === "collector") {
+      showCollectorWorkspacePage(
+        "collectorAssistantPage",
+        "#collectorAssistantPageHeading",
+      );
+      return "Opened the Collector Intelligent Assistant page.";
+    }
+    return "The Intelligent Assistant page is available in the Collector workspace. You can still ask me questions here.";
+  }
+  if (action === "tasks") {
+    if (currentRole === "pa") {
+      await showSite("pa");
+      document.querySelector("#taskDate").focus();
+      return "Opened the PA task board.";
+    }
+    if (currentRole === "collector") {
+      await showSite("collector");
+      document.querySelector("#todayTasksHeading").focus();
+      return "Opened the Collector dashboard and task board.";
+    }
+    return "The task board is available to Collectors and PAs.";
+  }
+  if (action === "home") {
+    if (currentRole === "public") {
+      document.querySelector("#publicHeading").focus();
+    } else {
+      await showSite(currentRole === "pa" ? "pa" : "collector");
+    }
+    return "Opened your workspace home page.";
+  }
+  return "I can open available pages or answer questions about the application.";
+}
+
+function appendMakkalMitraText(role, text) {
+  const messages = document.querySelector("#makkalMitraMessages");
+  messages.querySelector(".makkal-mitra-welcome")?.remove();
+  const message = document.createElement("article");
+  message.className = `chat-message chat-message-${role}`;
+  message.append(makeText(role === "assistant" ? "Makkal Mitra" : "You", "chat-message-label"));
+  const content = document.createElement("div");
+  content.className = "chat-message-content";
+  renderMessageText(content, text);
+  message.append(content);
+  messages.append(message);
+  messages.scrollTop = messages.scrollHeight;
+}
+
+function appendMakkalMitraResponse(response) {
+  const messages = document.querySelector("#makkalMitraMessages");
+  messages.querySelector(".makkal-mitra-welcome")?.remove();
+  const message = document.createElement("article");
+  message.className = "chat-message chat-message-assistant";
+  message.append(makeText("Makkal Mitra", "chat-message-label"));
+  const content = document.createElement("div");
+  content.className = "chat-message-content";
+  message.append(content);
+  renderStructuredChatMessage(message, response);
+  messages.append(message);
+  messages.scrollTop = messages.scrollHeight;
+}
+
+async function submitMakkalMitraQuestion(question) {
+  const normalized = String(question || "").trim();
+  if (!normalized || makkalMitraBusy) return;
+  const generation = makkalMitraGeneration;
+  makkalMitraBusy = true;
+  document.querySelector("#makkalMitraSend").disabled = true;
+  document.querySelector("#makkalMitraVoice").disabled = true;
+  document.querySelector("#makkalMitraQuestion").value = "";
+  appendMakkalMitraText("user", normalized);
+  const history = makkalMitraHistory.slice(-6);
+  makkalMitraHistory.push({ role: "user", content: normalized });
+  setNotice(document.querySelector("#makkalMitraStatus"), "Working on your request…");
+  try {
+    const navigationAction = getMakkalMitraNavigationAction(normalized);
+    if (navigationAction) {
+      const result = await navigateMakkalMitra(navigationAction);
+      if (generation !== makkalMitraGeneration) return;
+      appendMakkalMitraText("assistant", result);
+      makkalMitraHistory.push({ role: "assistant", content: result });
+    } else {
+      const response = await api("/api/makkal-mitra", {
+        method: "POST",
+        body: JSON.stringify({
+          question: normalized,
+          district: selectedDistrict.value
+            || currentPublicProfile?.district
+            || currentCollectorProfile?.city
+            || currentPaProfile?.city
+            || null,
+          history,
+        }),
+      });
+      if (generation !== makkalMitraGeneration) return;
+      appendMakkalMitraResponse(response);
+      makkalMitraHistory.push({
+        role: "assistant",
+        content: [response.summary, response.answer].filter(Boolean).join("\n"),
+      });
+    }
+    if (makkalMitraHistory.length > 12) {
+      makkalMitraHistory.splice(0, makkalMitraHistory.length - 12);
+    }
+    setNotice(document.querySelector("#makkalMitraStatus"), "", false);
+  } catch (error) {
+    if (generation === makkalMitraGeneration) {
+      appendMakkalMitraText("assistant", `I couldn't complete that request: ${error.message}`);
+    }
+    setNotice(document.querySelector("#makkalMitraStatus"), "", false);
+  } finally {
+    if (generation === makkalMitraGeneration) {
+      makkalMitraBusy = false;
+      document.querySelector("#makkalMitraSend").disabled = false;
+      document.querySelector("#makkalMitraVoice").disabled = false;
+      document.querySelector("#makkalMitraQuestion").focus();
+    }
+  }
+}
+
 function configureSiteNavigation(session) {
   currentRole = session.role || "collector";
   currentCollectorProfile = session.collector_profile || null;
+  currentPaProfile = session.pa_profile || null;
   currentPublicProfile = session.public_profile || null;
   renderDistrictIncidentKpis();
   if (paRequestRefreshTimer !== null) {
@@ -576,7 +816,19 @@ function renderCollectorPublicIssues(data) {
         "public-issue-report-count",
       ),
     );
-    card.append(heading, makeText(issue.description, "public-issue-description"));
+    card.append(
+      heading,
+      makeText(
+        `AI department suggestion: ${issue.department || "Not yet assigned"}`,
+        "public-issue-department",
+      ),
+      makeText(issue.description, "public-issue-description"),
+    );
+    appendPublicIssueEnglishTranslation(
+      card,
+      issue.english_description,
+      issue.description,
+    );
     const extraReports = (issue.reports || []).slice(1);
     if (extraReports.length) {
       const details = document.createElement("details");
@@ -590,7 +842,10 @@ function renderCollectorPublicIssues(data) {
       for (const report of extraReports) {
         const reportItem = document.createElement("li");
         reportItem.className = "public-issue-details-text";
-        reportItem.textContent = report;
+        const details = typeof report === "string" ? report : report.details;
+        const englishDetails = typeof report === "string" ? "" : report.english_details;
+        reportItem.textContent = details || "";
+        appendPublicIssueEnglishTranslation(reportItem, englishDetails, details);
         reportList.append(reportItem);
       }
       details.append(reportList);
@@ -611,6 +866,14 @@ function renderCollectorPublicIssues(data) {
   }
 }
 
+function appendPublicIssueEnglishTranslation(container, translation, original) {
+  const englishDescription = String(translation || "").trim();
+  if (!englishDescription || englishDescription === String(original || "").trim()) return;
+  container.append(
+    makeText(`English translation: ${englishDescription}`, "public-issue-translation"),
+  );
+}
+
 function updatePublicIssueCategoryPreview() {
   const description = document.querySelector("#publicIssueDescription").value.trim();
   const preview = document.querySelector("#publicIssueCategoryPreview");
@@ -619,9 +882,8 @@ function updatePublicIssueCategoryPreview() {
     preview.hidden = true;
     return;
   }
-  const category = PUBLIC_ISSUE_CATEGORY_RULES.find(([, pattern]) => pattern.test(description))?.[0]
-    || "other";
-  preview.textContent = `Automatically categorized as ${PUBLIC_ISSUE_CATEGORY_LABELS[category]}.`;
+  preview.textContent =
+    "AI will translate Tamil text and suggest a responsible department when you submit this report.";
   preview.hidden = false;
 }
 
@@ -657,7 +919,19 @@ async function loadPublicUserIssues() {
         makeText(issue.area_name, "public-issue-area"),
         makeText(issue.status === "resolved" ? "Resolved" : "Open", "public-issue-status"),
       );
-      card.append(heading, makeText(issue.your_details, "public-issue-description"));
+      card.append(
+        heading,
+        makeText(
+          `AI department suggestion: ${issue.department || "Not yet assigned"}`,
+          "public-issue-department",
+        ),
+        makeText(issue.your_details, "public-issue-description"),
+      );
+      appendPublicIssueEnglishTranslation(
+        card,
+        issue.your_english_details,
+        issue.your_details,
+      );
       const reportedAt = issue.reported_at ? `Reported ${formatIst(issue.reported_at)}` : "";
       if (reportedAt) card.append(makeText(reportedAt, "public-issue-reported-at"));
       list.append(card);
@@ -754,16 +1028,22 @@ async function loadCollectorWorkspace() {
     loadIncidentMapData(),
     loadBoundaries(),
     loadIndexStatus(),
-    loadAssistantEvaluationMetrics(),
   ]);
 }
 
-async function loadAssistantEvaluationMetrics() {
+async function loadAssistantEvaluationMetrics({ latestAnswer = false } = {}) {
   const count = document.querySelector("#evaluationCount");
+  const grid = document.querySelector(".evaluation-grid");
   const accuracy = document.querySelector("#evaluationAccuracy");
   const relevance = document.querySelector("#evaluationRelevance");
   const hallucination = document.querySelector("#evaluationHallucination");
+  const precision = document.querySelector("#evaluationPrecision");
+  const recall = document.querySelector("#evaluationRecall");
   const note = document.querySelector("#evaluationNote");
+  if (latestAnswer) {
+    count.textContent = "Updating metrics for the latest answer…";
+    grid.setAttribute("aria-busy", "true");
+  }
   try {
     const data = await api("/api/assistant/evaluations");
     const formatScore = (value) => (
@@ -776,6 +1056,10 @@ async function loadAssistantEvaluationMetrics() {
     hallucination.textContent = (
       data.hallucinationRate === null ? "N/A" : formatScore(data.hallucinationRate)
     );
+    precision.textContent = (
+      data.precision === null ? "N/A" : formatScore(data.precision)
+    );
+    recall.textContent = data.recall === null ? "N/A" : formatScore(data.recall);
     count.textContent =
       `${data.evaluatedAnswers} evaluated in the past ${data.windowDays} days`;
     const activity = [];
@@ -784,10 +1068,10 @@ async function loadAssistantEvaluationMetrics() {
     if (activity.length) count.textContent += ` · ${activity.join(" · ")}`;
     if (data.evaluatedAnswers === 0) {
       note.textContent =
-        "No completed evaluations in this period yet. New Collector assistant answers are evaluated automatically. Scores are estimates from the configured Groq model against retrieved evidence, not human-verified ground truth; question and answer text are not stored with the metrics.";
+        "No completed evaluations in this period yet. New Collector assistant answers are evaluated automatically. Scores are estimates from the configured Groq model against retrieved evidence, not human-verified ground truth; recall also counts omitted evidence-backed facts. Question and answer text are not stored with the metrics.";
     } else {
       note.textContent =
-        `Hallucination rate counts unsupported or contradicted factual claims (${data.unsupportedClaims} of ${data.factualClaims}). Scores are estimates from the configured Groq model against retrieved evidence, not human-verified ground truth; question and answer text are not stored with the metrics.`;
+        `Hallucination rate counts unsupported or contradicted factual claims (${data.unsupportedClaims} of ${data.factualClaims}). Precision uses supported claims over all factual answer claims; recall uses supported claims over supported plus omitted evidence-backed facts. Recall currently includes ${data.recallEvaluatedAnswers} evaluations with omission counts; older evaluations cannot provide recall. These are estimates from the configured Groq model, not human-verified ground truth. Question and answer text are not stored with the metrics.`;
     }
     if (assistantEvaluationRefreshTimer) {
       window.clearTimeout(assistantEvaluationRefreshTimer);
@@ -803,8 +1087,12 @@ async function loadAssistantEvaluationMetrics() {
     accuracy.textContent = "—";
     relevance.textContent = "—";
     hallucination.textContent = "—";
+    precision.textContent = "—";
+    recall.textContent = "—";
     count.textContent = "Evaluation metrics unavailable";
     note.textContent = error.message;
+  } finally {
+    if (latestAnswer) grid.removeAttribute("aria-busy");
   }
 }
 
@@ -812,7 +1100,6 @@ function renderDistrictIncidentKpis() {
   const district = currentCollectorProfile?.city || "";
   const districtData = district ? mapDistrictData.get(district) : null;
   const totalElement = document.querySelector("#metricReported");
-  const caption = document.querySelector("#metricReportedCaption");
   const heading = document.querySelector("#incidentCategoryHeading");
   const pie = document.querySelector("#incidentCategoryPie");
   const legend = document.querySelector("#incidentCategoryLegend");
@@ -823,7 +1110,6 @@ function renderDistrictIncidentKpis() {
 
   if (!district) {
     totalElement.textContent = "—";
-    caption.textContent = "Collector district is unavailable";
     pie.style.background = "#e8edf3";
     pie.setAttribute("aria-label", "Collector district is unavailable");
     appendIncidentCategoryEmpty(legend, "Collector district is unavailable.");
@@ -831,7 +1117,6 @@ function renderDistrictIncidentKpis() {
   }
   if (!categoryDataReady) {
     totalElement.textContent = "—";
-    caption.textContent = `Loading incident data for ${district}…`;
     pie.style.background = "#e8edf3";
     pie.setAttribute("aria-label", `Loading incident categories for ${district}`);
     appendIncidentCategoryEmpty(legend, "Loading incident data…");
@@ -839,7 +1124,6 @@ function renderDistrictIncidentKpis() {
   }
   if (!districtData) {
     totalElement.textContent = "—";
-    caption.textContent = `No incident data returned for ${district}`;
     pie.style.background = "#e8edf3";
     pie.setAttribute("aria-label", `No incident data returned for ${district}`);
     appendIncidentCategoryEmpty(legend, "District incident data is unavailable.");
@@ -850,7 +1134,6 @@ function renderDistrictIncidentKpis() {
   const parsedTotal = Number(districtData.totalCount);
   const total = Number.isFinite(parsedTotal) ? parsedTotal : incidents.length;
   totalElement.textContent = displayNumber(total);
-  caption.textContent = `${district} district · deduplicated reports in the past 7 days`;
 
   const categoryCounts = new Map();
   for (const incident of incidents) {
@@ -988,17 +1271,6 @@ function renderDashboard(data) {
   const freshness = data.freshness;
   document.querySelector("#metricFreshness").textContent =
     freshness ? formatIst(freshness, { dateStyle: "short", timeStyle: "short" }) : "Unknown";
-  document.querySelector("#metricFreshnessCaption").textContent = freshness
-    ? "Most recent successful source ingestion"
-    : "No successful source ingestion has been recorded";
-  if (freshness) {
-    const ageHours = (Date.now() - new Date(freshness).getTime()) / 3_600_000;
-    if (ageHours > 48) {
-      document.querySelector("#metricFreshnessCaption").textContent =
-        "Last successful source ingestion is over 48 hours old";
-    }
-  }
-
   if (data.tngis_error) {
     setNotice(
       document.querySelector("#pageError"),
@@ -1426,13 +1698,16 @@ function appendSourceSection(message, sources) {
   if (!validSources.length) return;
   const sourceSection = document.createElement("div");
   sourceSection.className = "answer-sources";
-  sourceSection.append(makeText("Sources used", "answer-sources-heading"));
+  sourceSection.append(makeText("Sources cited", "answer-sources-heading"));
   for (const source of validSources) {
     const link = document.createElement("a");
     link.href = source.url;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
-    link.textContent = `${source.name} · ${source.evidence_level}`;
+    const citation = /^\d+$/.test(String(source.citation_id || ""))
+      ? `[${source.citation_id}] `
+      : "";
+    link.textContent = `${citation}${source.name} · ${source.evidence_level}`;
     sourceSection.append(link);
   }
   message.append(sourceSection);
@@ -1800,14 +2075,24 @@ function renderStructuredChatMessage(message, response) {
     content.append(makeText(response.title, "chat-answer-heading"));
   }
   if (response.summary) {
-    content.append(makeText(response.summary, "chat-answer-summary"));
+    content.append(makeText("Direct answer", "response-section-heading"));
+    const summary = document.createElement("div");
+    summary.className = "chat-answer-summary";
+    renderMessageText(summary, response.summary);
+    content.append(summary);
   }
-  renderMessageText(content, response.answer || "No answer was returned.");
+  if (response.answer) {
+    content.append(makeText("Explanation", "response-section-heading"));
+    renderMessageText(content, response.answer);
+  }
+  if (!response.answer && !response.summary) {
+    content.append(makeText("No answer was returned.", "chat-answer-paragraph"));
+  }
   renderResponseVisualization(message, response);
   if (response.key_observations?.length) {
     const section = document.createElement("section");
     section.className = "response-observations";
-    section.append(makeText("Key observations", "response-section-heading"));
+    section.append(makeText("Key points", "response-section-heading"));
     const list = document.createElement("ul");
     for (const observation of response.key_observations) {
       list.append(makeText(observation, "response-observation"));
@@ -1934,7 +2219,7 @@ async function askQuestion(question) {
     }
     chatHistory.push({ role: "assistant", content: response.answer });
     document.querySelector("#userLinks").value = "";
-    void loadAssistantEvaluationMetrics();
+    await loadAssistantEvaluationMetrics({ latestAnswer: true });
   } catch (error) {
     loading.querySelector(".chat-message-content").textContent = error.message;
     loading.classList.add("chat-message-error");
@@ -2135,6 +2420,7 @@ async function enterDashboard(session) {
   showDashboard();
   configureSiteNavigation(session);
   document.querySelector("#collectorWorkspace").hidden = true;
+  document.querySelector("#collectorAssistantPage").hidden = true;
   document.querySelector("#collectorMinutesPage").hidden = true;
   document.querySelector("#collectorPublicIssuesPage").hidden = true;
   document.querySelector("#paWorkspace").hidden = true;
@@ -2158,6 +2444,22 @@ logoutButton.addEventListener("click", async () => {
 
 document.querySelector("#collectorSiteButton").addEventListener("click", () => showSite("collector"));
 document.querySelector("#paSiteButton").addEventListener("click", () => showSite("pa"));
+document.querySelector("#makkalMitraLauncher").addEventListener("click", () => {
+  const isOpening = document.querySelector("#makkalMitraPanel").hidden;
+  setMakkalMitraOpen(isOpening, !isOpening);
+});
+document.querySelector("#makkalMitraClose").addEventListener("click", () => {
+  setMakkalMitraOpen(false, true);
+});
+document.querySelector("#makkalMitraForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  await submitMakkalMitraQuestion(
+    document.querySelector("#makkalMitraQuestion").value,
+  );
+});
+document.querySelector("#makkalMitraVoice").addEventListener("click", (event) => {
+  void recordMakkalMitraVoiceCommand(event.currentTarget);
+});
 document.querySelector("#workspaceMenuButton").addEventListener("click", () => {
   const isOpening = document.querySelector("#siteSidebar").hidden;
   setWorkspaceSidebarOpen(isOpening, !isOpening);
@@ -2172,23 +2474,44 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && !document.querySelector("#siteSidebar").hidden) {
     setWorkspaceSidebarOpen(false, true);
   }
+  if (event.key === "Escape" && !document.querySelector("#makkalMitraPanel").hidden) {
+    setMakkalMitraOpen(false, true);
+  }
 });
 document.querySelector("#refreshPaRequests").addEventListener("click", loadPaRequests);
 document.querySelector("#refreshPublicIssues").addEventListener("click", loadPublicUserIssues);
 document.querySelector("#refreshCollectorPublicIssues").addEventListener("click", loadCollectorPublicIssues);
 document.querySelector("#openCollectorPublicIssues").addEventListener("click", async () => {
-  document.querySelector("#collectorWorkspace").hidden = true;
-  document.querySelector("#collectorMinutesPage").hidden = true;
-  const page = document.querySelector("#collectorPublicIssuesPage");
-  page.hidden = false;
-  document.querySelector("#collectorPublicIssuesPageHeading").focus();
+  showCollectorWorkspacePage(
+    "collectorPublicIssuesPage",
+    "#collectorPublicIssuesPageHeading",
+  );
   await loadCollectorPublicIssues();
+});
+
+document.querySelector("#openCollectorAssistant").addEventListener("click", () => {
+  showCollectorWorkspacePage(
+    "collectorAssistantPage",
+    "#collectorAssistantPageHeading",
+  );
+});
+document.querySelector("#openCollectorAssistantFromNav").addEventListener("click", () => {
+  showCollectorWorkspacePage(
+    "collectorAssistantPage",
+    "#collectorAssistantPageHeading",
+  );
 });
 
 document.querySelector("#publicIssueForm").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const button = document.querySelector("#submitPublicIssue");
-  button.disabled = true;
+  if (publicIssueVoiceBusy) {
+    setNotice(
+      document.querySelector("#publicIssueVoiceMessage"),
+      "Wait for the voice recording or transcription to finish before submitting.",
+    );
+    return;
+  }
+  setPublicIssueVoiceBusy(true);
   setNotice(document.querySelector("#publicIssueError"), "", false);
   setNotice(document.querySelector("#publicIssueMessage"), "", false);
   setNotice(document.querySelector("#publicIssueFormMessage"), "", false);
@@ -2204,21 +2527,31 @@ document.querySelector("#publicIssueForm").addEventListener("submit", async (eve
       !response.issue
       || typeof response.issue.category_label !== "string"
       || typeof response.issue.district !== "string"
+      || typeof response.issue.department !== "string"
+      || typeof response.issue.english_description !== "string"
     ) {
       await loadPublicUserIssues();
       throw new Error("The report response was incomplete. Check Your Reports before submitting again.");
     }
+    const submittedDescription = document.querySelector("#publicIssueDescription").value.trim();
+    const successMessage =
+      `Your report was saved for ${response.issue.district}. `
+      + `AI department suggestion: ${response.issue.department}.`;
+    const translatedDescription = response.issue.english_description.trim();
+    const translationNote = translatedDescription !== submittedDescription
+      ? ` English translation: ${translatedDescription}`
+      : "";
     document.querySelector("#publicIssueDescription").value = "";
     updatePublicIssueCategoryPreview();
     setNotice(
       document.querySelector("#publicIssueMessage"),
-      `Your ${response.issue.category_label} report was saved for ${response.issue.district}. Reports for the same open issue and area are grouped together.`,
+      `${successMessage}${translationNote} Reports for the same open issue, area, and department are grouped together.`,
     );
     await loadPublicUserIssues();
   } catch (error) {
     setNotice(document.querySelector("#publicIssueError"), error.message);
   } finally {
-    button.disabled = false;
+    setPublicIssueVoiceBusy(false);
   }
 });
 
@@ -2227,14 +2560,208 @@ document.querySelector("#publicIssueDescription").addEventListener(
   updatePublicIssueCategoryPreview,
 );
 
+function setPublicIssueVoiceBusy(busy) {
+  publicIssueVoiceBusy = busy;
+  document.querySelector("#submitPublicIssue").disabled = busy;
+  document.querySelector("#publicIssueAudioUpload").disabled = busy;
+  document.querySelector("#publicIssueRecordButton").disabled = busy;
+}
+
+async function requestAudioTranscription(file) {
+  if (file.size > 25_000_000) {
+    throw new Error("Audio must be no larger than 25 MB.");
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return api("/api/transcribe", {
+    method: "POST",
+    body: JSON.stringify({
+      audio_base64: btoa(binary),
+      filename: file.name || "recording.webm",
+      content_type: file.type || "audio/webm",
+    }),
+  });
+}
+
+async function recordMakkalMitraVoiceCommand(button) {
+  const status = document.querySelector("#makkalMitraStatus");
+  if (makkalMitraRecorder?.state === "recording") {
+    button.disabled = true;
+    button.textContent = "Transcribing…";
+    makkalMitraRecorder.stop();
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    setNotice(status, "Voice recording is not supported in this browser.");
+    return;
+  }
+  const generation = makkalMitraGeneration;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    makkalMitraVoiceStream = stream;
+    makkalMitraVoiceCancelled = false;
+    makkalMitraRecordedChunks = [];
+    const recorder = new MediaRecorder(stream);
+    makkalMitraRecorder = recorder;
+    recorder.addEventListener("dataavailable", (event) => {
+      if (event.data.size) makkalMitraRecordedChunks.push(event.data);
+    });
+    recorder.addEventListener("stop", async () => {
+      stream.getTracks().forEach((track) => track.stop());
+      makkalMitraVoiceStream = null;
+      if (makkalMitraVoiceCancelled || generation !== makkalMitraGeneration) {
+        button.textContent = "Speak";
+        button.disabled = false;
+        return;
+      }
+      const blob = new Blob(makkalMitraRecordedChunks, {
+        type: recorder.mimeType || "audio/webm",
+      });
+      if (!blob.size) {
+        setNotice(status, "No audio was recorded. Try again.");
+        button.textContent = "Speak";
+        button.disabled = false;
+        document.querySelector("#makkalMitraSend").disabled = false;
+        return;
+      }
+      setNotice(status, "Transcribing English or Tamil speech…");
+      try {
+        const file = new File([blob], "makkal-mitra-command.webm", {
+          type: blob.type,
+        });
+        const result = await requestAudioTranscription(file);
+        if (generation !== makkalMitraGeneration) return;
+        const transcript = String(result.transcript || "").trim();
+        if (!transcript) throw new Error("No speech was recognised. Try again.");
+        await submitMakkalMitraQuestion(transcript);
+      } catch (error) {
+        if (generation === makkalMitraGeneration) {
+          setNotice(status, `Voice request failed: ${error.message}`);
+        }
+      } finally {
+        if (generation === makkalMitraGeneration) {
+          button.textContent = "Speak";
+          button.disabled = false;
+          document.querySelector("#makkalMitraSend").disabled = false;
+        }
+      }
+    }, { once: true });
+    recorder.start();
+    document.querySelector("#makkalMitraSend").disabled = true;
+    button.textContent = "Stop and send";
+    setNotice(status, "Listening… select Stop and send when finished.");
+  } catch (error) {
+    stream?.getTracks().forEach((track) => track.stop());
+    makkalMitraVoiceStream = null;
+    setNotice(status, `Microphone unavailable: ${error.message}`);
+    button.textContent = "Speak";
+    button.disabled = false;
+  }
+}
+
+async function transcribePublicIssueFile(file) {
+  const message = document.querySelector("#publicIssueVoiceMessage");
+  if (!file) return;
+  setPublicIssueVoiceBusy(true);
+  setNotice(message, "Transcribing audio…");
+  try {
+    const result = await requestAudioTranscription(file);
+    const transcript = String(result.transcript || "").trim();
+    if (!transcript) {
+      throw new Error("No speech was recognised. Try a clearer or longer recording.");
+    }
+    const description = document.querySelector("#publicIssueDescription");
+    const currentText = description.value.trim();
+    const combinedText = [currentText, transcript].filter(Boolean).join("\n");
+    if (combinedText.length > 5000) {
+      setNotice(
+        message,
+        "Transcript exceeds the 5,000-character description limit. Shorten it before adding it.",
+      );
+      return;
+    }
+    description.value = combinedText;
+    updatePublicIssueCategoryPreview();
+    setNotice(message, "Transcript added. Review and edit the description before submitting.");
+  } catch (error) {
+    setNotice(message, `Transcription failed: ${error.message}`);
+  } finally {
+    setPublicIssueVoiceBusy(false);
+  }
+}
+
+document.querySelector("#publicIssueAudioUpload").addEventListener("change", (event) => {
+  const [file] = event.currentTarget.files || [];
+  if (file) transcribePublicIssueFile(file);
+  event.currentTarget.value = "";
+});
+
+document.querySelector("#publicIssueRecordButton").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const message = document.querySelector("#publicIssueVoiceMessage");
+  if (publicIssueMediaRecorder?.state === "recording") {
+    button.disabled = true;
+    button.textContent = "Transcribing…";
+    button.classList.remove("is-recording");
+    publicIssueMediaRecorder.stop();
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    setNotice(message, "Microphone recording is not supported in this browser. Upload an audio file instead.");
+    return;
+  }
+  setPublicIssueVoiceBusy(true);
+  button.disabled = true;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    publicIssueRecordedChunks = [];
+    const recorder = new MediaRecorder(stream);
+    publicIssueMediaRecorder = recorder;
+    recorder.addEventListener("dataavailable", (recordingEvent) => {
+      if (recordingEvent.data.size) publicIssueRecordedChunks.push(recordingEvent.data);
+    });
+    recorder.addEventListener("stop", async () => {
+      stream.getTracks().forEach((track) => track.stop());
+      const blob = new Blob(publicIssueRecordedChunks, {
+        type: recorder.mimeType || "audio/webm",
+      });
+      if (!blob.size) {
+        setNotice(message, "The recording was empty. Try recording again.");
+        setPublicIssueVoiceBusy(false);
+      } else {
+        await transcribePublicIssueFile(
+          new File([blob], "public-issue-recording.webm", { type: blob.type }),
+        );
+      }
+      button.disabled = false;
+      button.textContent = "Record voice";
+    }, { once: true });
+    recorder.start();
+    button.disabled = false;
+    button.textContent = "Stop and transcribe";
+    button.classList.add("is-recording");
+    setNotice(message, "Recording… select “Stop and transcribe” when finished.");
+  } catch (error) {
+    stream?.getTracks().forEach((track) => track.stop());
+    setPublicIssueVoiceBusy(false);
+    button.disabled = false;
+    setNotice(message, `Microphone unavailable: ${error.message}`);
+  }
+});
+
 document.querySelector("#openMeetingMinutes").addEventListener("click", () => {
-  document.querySelector("#collectorWorkspace").hidden = true;
-  document.querySelector("#collectorMinutesPage").hidden = false;
+  showCollectorWorkspacePage("collectorMinutesPage", "#collectorMinutesHeading");
   document.querySelector("#meetingQueryDate").focus();
 });
 
 document.querySelector("#backToCollector").addEventListener("click", () => showSite("collector"));
 document.querySelector("#backFromCollectorPublicIssues").addEventListener("click", () => showSite("collector"));
+document.querySelector("#backFromCollectorAssistant").addEventListener("click", () => showSite("collector"));
 
 document.querySelector("#openMeetingUpload").addEventListener("click", () => {
   document.querySelector("#paHome").hidden = true;
@@ -2371,7 +2898,10 @@ document.querySelector("#cancelTaskEdit").addEventListener("click", cancelTaskEd
 districtPicker.addEventListener("change", () => selectDistrict(districtPicker.value));
 document.querySelector("#clearDistrictContext").addEventListener("click", () => selectDistrict(""));
 document.querySelector("#askAboutDistrict").addEventListener("click", () => {
-  document.querySelector("#assistant").scrollIntoView({ behavior: "smooth" });
+  showCollectorWorkspacePage(
+    "collectorAssistantPage",
+    "#collectorAssistantPageHeading",
+  );
   chatQuestion.focus();
 });
 
@@ -2381,13 +2911,6 @@ chatForm.addEventListener("submit", async (event) => {
   if (!question.trim()) return;
   chatQuestion.value = "";
   await askQuestion(question);
-});
-
-document.querySelectorAll(".suggestion").forEach((button) => {
-  button.addEventListener("click", () => {
-    chatQuestion.value = button.textContent.trim();
-    chatQuestion.focus();
-  });
 });
 
 document.querySelector("#toggleLinks").addEventListener("click", (event) => {
@@ -2439,25 +2962,9 @@ document.querySelector("#rebuildIndexButton").addEventListener("click", async ()
 async function transcribeFile(file) {
   const message = document.querySelector("#voiceMessage");
   if (!file) return;
-  if (file.size > 25_000_000) {
-    setNotice(message, "Audio must be no larger than 25 MB.");
-    return;
-  }
   setNotice(message, "Transcribing audio…");
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
-  }
   try {
-    const result = await api("/api/transcribe", {
-      method: "POST",
-      body: JSON.stringify({
-        audio_base64: btoa(binary),
-        filename: file.name || "recording.webm",
-        content_type: file.type || "audio/webm",
-      }),
-    });
+    const result = await requestAudioTranscription(file);
     setNotice(message, `Recognised: ${result.transcript}`);
     chatQuestion.value = result.transcript;
     await askQuestion(result.transcript);

@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import os
@@ -8,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from groq import APIError
 
@@ -191,6 +192,56 @@ class WebsiteAuthenticationTests(unittest.TestCase):
         self.assertEqual(status, "200 OK")
         self.assertEqual(json.loads(body), {"answer": "ok"})
         chat.assert_called_once_with({"question": "What happened?"}, collector_id=18)
+
+    def test_makkal_mitra_allows_public_help_without_exposing_incident_database(self):
+        public_cookie = web_app._session_cookie(
+            {"wsgi.url_scheme": "http"}, "public", 29
+        ).split(";", 1)[0]
+        app_help_body = {
+            "question": "How do I submit a public issue?",
+            "district": "Madurai",
+        }
+        public_info_body = {
+            "question": "What is the water supply status in Madurai?",
+            "district": "Madurai",
+        }
+        with patch.object(
+            web_app, "_chat_response", return_value={"answer": "ok"}
+        ) as chat:
+            help_status, _, _ = self._request(
+                "/api/makkal-mitra",
+                method="POST",
+                payload=app_help_body,
+                cookie=public_cookie,
+            )
+            info_status, _, _ = self._request(
+                "/api/makkal-mitra",
+                method="POST",
+                payload=public_info_body,
+                cookie=public_cookie,
+            )
+            legacy_chat_status, _, _ = self._request(
+                "/api/chat",
+                method="POST",
+                payload=public_info_body,
+                cookie=public_cookie,
+            )
+
+        self.assertEqual(help_status, "200 OK")
+        self.assertEqual(info_status, "200 OK")
+        self.assertEqual(legacy_chat_status, "403 Forbidden")
+        self.assertEqual(chat.call_count, 2)
+        self.assertEqual(
+            chat.call_args_list[0].kwargs,
+            {
+                "assistant_name": "Makkal Mitra",
+                "application_context": web_app.MAKKAL_MITRA_APPLICATION_GUIDE,
+                "allow_incident_data": False,
+                "retrieve_sources": False,
+            },
+        )
+        self.assertFalse(chat.call_args_list[1].kwargs["allow_incident_data"])
+        self.assertTrue(chat.call_args_list[1].kwargs["retrieve_sources"])
 
     def test_map_district_counts_and_incident_list_use_the_seven_day_window(self):
         now = datetime.now(timezone.utc)
@@ -1485,6 +1536,40 @@ class WebsiteAuthenticationTests(unittest.TestCase):
         self.assertEqual(status, "403 Forbidden")
         self.assertIn("public issue reports only", json.loads(body)["error"])
 
+    def test_public_users_can_transcribe_audio_for_issue_descriptions(self):
+        cookie = web_app._session_cookie(
+            {"wsgi.url_scheme": "http"}, "public", 73
+        ).split(";", 1)[0]
+        audio = b"sample audio bytes"
+        payload = {
+            "audio_base64": base64.b64encode(audio).decode("ascii"),
+            "filename": "issue-recording.webm",
+            "content_type": "audio/webm",
+        }
+        with patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}), patch.object(
+            web_app.speech_transcription,
+            "transcribe_audio",
+            return_value="Water supply is interrupted.",
+        ) as transcribe:
+            status, _, body = self._request(
+                "/api/transcribe",
+                method="POST",
+                payload=payload,
+                cookie=cookie,
+            )
+
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(
+            json.loads(body),
+            {"transcript": "Water supply is interrupted."},
+        )
+        transcribe.assert_called_once_with(
+            audio_bytes=audio,
+            filename="issue-recording.webm",
+            content_type="audio/webm",
+            api_key="test-key",
+        )
+
     def test_public_user_registration_is_postgres_backed_and_password_hashed(self):
         registration = {
             "full_name": "Nila Resident",
@@ -1578,6 +1663,64 @@ class WebsiteAuthenticationTests(unittest.TestCase):
             web_app._normalize_public_issue_area("anna nagar"),
         )
 
+    def test_ai_classification_translates_tamil_and_selects_a_supported_department(self):
+        response = SimpleNamespace(content=json.dumps({
+            "english_translation": "There is heavy water stagnation in my area.",
+            "department": "Municipal Administration and Water Supply Department",
+        }))
+        fake_llm = SimpleNamespace(invoke=Mock(return_value=response))
+        with patch.dict(os.environ, {
+            "GROQ_API_KEY": "test-key",
+            "PRIMARY_MODEL": "openai/gpt-oss-120b",
+        }), patch(
+            "langchain_groq.ChatGroq", return_value=fake_llm
+        ) as chat_groq:
+            result = web_app._classify_public_issue_department(
+                "என்னுடைய ஏரியாவில் தண்ணீர் தேக்கம் அதிகமாக உள்ளது.",
+                "Chennai",
+                "K K Nagar",
+            )
+
+        self.assertEqual(
+            result["english_description"],
+            "There is heavy water stagnation in my area.",
+        )
+        self.assertEqual(web_app._categorize_public_issue(result["english_description"]), "water")
+        self.assertEqual(
+            result["department"],
+            "Municipal Administration and Water Supply Department",
+        )
+        chat_groq.assert_called_once_with(
+            model="openai/gpt-oss-120b",
+            temperature=0,
+            api_key="test-key",
+        )
+        classification_input = json.loads(fake_llm.invoke.call_args.args[0][1]["content"])
+        self.assertEqual(classification_input["district"], "Chennai")
+        self.assertEqual(classification_input["area"], "K K Nagar")
+        self.assertIn("என்னுடைய ஏரியாவில்", classification_input["report"])
+
+    def test_ai_classification_rejects_department_names_outside_the_allowed_list(self):
+        response = SimpleNamespace(content=json.dumps({
+            "english_translation": "The ration shop is closed.",
+            "department": "Ration Shop Department",
+        }))
+        fake_llm = SimpleNamespace(invoke=Mock(return_value=response))
+        with patch.dict(os.environ, {
+            "GROQ_API_KEY": "test-key",
+            "PRIMARY_MODEL": "openai/gpt-oss-120b",
+        }), patch(
+            "langchain_groq.ChatGroq", return_value=fake_llm
+        ):
+            with self.assertRaises(web_app.RequestError) as error:
+                web_app._classify_public_issue_department(
+                    "ரேஷன் கடை மூடப்பட்டுள்ளது",
+                    "Chennai",
+                    "K K Nagar",
+                )
+
+        self.assertEqual(error.exception.status, "502 Bad Gateway")
+
     def test_public_issue_submissions_deduplicate_by_district_area_and_category(self):
         class FakeIssueConnection:
             def __init__(self):
@@ -1597,8 +1740,17 @@ class WebsiteAuthenticationTests(unittest.TestCase):
                 params = params or ()
                 self.result = None
                 if normalized_query.startswith("insert into public_issues"):
-                    district, area, area_key, category, description, creator_id = params
-                    key = (district, area_key, category)
+                    (
+                        district,
+                        area,
+                        area_key,
+                        category,
+                        description,
+                        department,
+                        english_description,
+                        creator_id,
+                    ) = params
+                    key = (district, area_key, category, department)
                     issue = self.issues.get(key)
                     if issue is None:
                         issue = {
@@ -1607,6 +1759,8 @@ class WebsiteAuthenticationTests(unittest.TestCase):
                             "area_name": area,
                             "description": description,
                             "category": category,
+                            "department": department,
+                            "english_description": english_description,
                             "status": "open",
                             "created_by": creator_id,
                             "created_at": datetime.now(timezone.utc),
@@ -1615,7 +1769,16 @@ class WebsiteAuthenticationTests(unittest.TestCase):
                         self.next_id += 1
                     self.result = tuple(
                         issue[key]
-                        for key in ("id", "area_name", "description", "category", "status", "created_at")
+                        for key in (
+                            "id",
+                            "area_name",
+                            "description",
+                            "category",
+                            "department",
+                            "english_description",
+                            "status",
+                            "created_at",
+                        )
                     )
                 elif normalized_query.startswith("insert into public_issue_reports"):
                     self.reports.add((params[0], params[1]))
@@ -1638,7 +1801,28 @@ class WebsiteAuthenticationTests(unittest.TestCase):
             web_app, "_COLLECTOR_SCHEMA_URL", "postgresql://test/db"
         ), patch.object(web_app, "_get_public_profile", side_effect=profiles.get), patch.object(
             web_app, "_collector_db_connection", return_value=connection
-        ), patch.object(web_app, "_ensure_collector_account_table"):
+        ), patch.object(web_app, "_ensure_collector_account_table"        ), patch.object(
+            web_app,
+            "_classify_public_issue_department",
+            side_effect=[
+                {
+                    "department": "Municipal Administration and Water Supply Department",
+                    "english_description": "No water supply in the area.",
+                },
+                {
+                    "department": "Municipal Administration and Water Supply Department",
+                    "english_description": "Water is not supplied in the area.",
+                },
+                {
+                    "department": "Municipal Administration and Water Supply Department",
+                    "english_description": "No water supply in the area.",
+                },
+                {
+                    "department": "Agriculture and Farmers Welfare Department",
+                    "english_description": "Irrigation water for crops is unavailable.",
+                },
+            ],
+        ):
             first = web_app._submit_public_issue(
                 1,
                 {"area_name": "Anna Nagar", "description": "No water supply in the area."},
@@ -1651,12 +1835,22 @@ class WebsiteAuthenticationTests(unittest.TestCase):
                 3,
                 {"area_name": "anna nagar", "description": "No water supply in the area."},
             )
+            different_department = web_app._submit_public_issue(
+                2,
+                {"area_name": "Anna Nagar", "description": "No irrigation water for crops."},
+            )
 
         self.assertEqual(first["id"], duplicate["id"])
+        self.assertEqual(
+            first["department"],
+            "Municipal Administration and Water Supply Department",
+        )
+        self.assertEqual(first["english_description"], "No water supply in the area.")
         self.assertEqual(first["report_count"], 1)
         self.assertEqual(duplicate["report_count"], 2)
         self.assertNotEqual(first["id"], other_district["id"])
-        self.assertEqual(len(connection.issues), 2)
+        self.assertNotEqual(first["id"], different_department["id"])
+        self.assertEqual(len(connection.issues), 3)
 
     def test_collector_public_issue_list_is_filtered_to_registered_district(self):
         class FakeIssueListConnection:
@@ -1680,10 +1874,21 @@ class WebsiteAuthenticationTests(unittest.TestCase):
                             "Anna Nagar",
                             "Water supply is unavailable.",
                             "water",
+                            "Municipal Administration and Water Supply Department",
+                            "Water supply is unavailable.",
                             "open",
                             2,
                             datetime.now(timezone.utc),
-                            ["Water supply is unavailable.", "No water since yesterday."],
+                            [
+                                {
+                                    "details": "Water supply is unavailable.",
+                                    "english_details": "Water supply is unavailable.",
+                                },
+                                {
+                                    "details": "நேற்று முதல் தண்ணீர் இல்லை.",
+                                    "english_details": "There has been no water since yesterday.",
+                                },
+                            ],
                         )
                     ]
                 elif normalized_query.startswith("select category, count(*)"):
@@ -1710,6 +1915,14 @@ class WebsiteAuthenticationTests(unittest.TestCase):
 
         self.assertEqual(result["district"], "Madurai")
         self.assertEqual(result["open_count"], 1)
+        self.assertEqual(
+            result["issues"][0]["department"],
+            "Municipal Administration and Water Supply Department",
+        )
+        self.assertEqual(
+            result["issues"][0]["reports"][1]["english_details"],
+            "There has been no water since yesterday.",
+        )
         self.assertEqual(result["issues"][0]["report_count"], 2)
         self.assertIn("i.district = %s and i.status = 'open'", connection.queries[0][0])
         self.assertEqual(connection.queries[0][1], ("Madurai",))
@@ -1819,16 +2032,60 @@ class WebsiteAuthenticationTests(unittest.TestCase):
 
 
 class WebsiteChatResponseTests(unittest.TestCase):
+    def test_makkal_mitra_application_help_uses_only_the_trusted_app_guide(self):
+        payload = {
+            "response_type": "text",
+            "title": "Submitting an issue",
+            "summary": "Public residents can use the issue form.",
+            "answer": "Review the report before submitting it.",
+            "visualization_type": "none",
+            "visualization_data": {},
+            "key_observations": [],
+            "priority_alerts": [],
+            "sources": [],
+            "last_updated": "",
+        }
+        calls = []
+        fake_llm = SimpleNamespace(
+            invoke=lambda messages: (
+                calls.append(messages) or SimpleNamespace(content=json.dumps(payload))
+            )
+        )
+        with patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}), patch.object(
+            web_app.district_index, "load_index"
+        ) as load_index, patch.object(
+            web_app, "_tavily_web_search"
+        ) as tavily_search, patch(
+            "langchain_groq.ChatGroq", return_value=fake_llm
+        ):
+            response = web_app._chat_response(
+                {"question": "How do I submit a public issue?"},
+                assistant_name="Makkal Mitra",
+                application_context=web_app.MAKKAL_MITRA_APPLICATION_GUIDE,
+                allow_incident_data=False,
+                retrieve_sources=False,
+            )
+
+        self.assertIn("You are Makkal Mitra", calls[0][0]["content"])
+        self.assertIn("Trusted application guide", calls[0][-1]["content"])
+        self.assertIn("Public residents can submit", calls[0][-1]["content"])
+        self.assertEqual(response["sources"], [])
+        self.assertEqual(response["last_updated"], "")
+        load_index.assert_not_called()
+        tavily_search.assert_not_called()
+
     def test_answer_evaluation_parser_validates_score_ranges_and_claim_counts(self):
         parsed = web_app._parse_answer_evaluation(json.dumps({
             "accuracy_score": 87.5,
             "relevance_score": 92,
             "factual_claims": 4,
             "unsupported_claims": 1,
+            "missing_claims": 2,
         }))
 
         self.assertEqual(parsed["accuracy_score"], 87.5)
         self.assertEqual(parsed["relevance_score"], 92)
+        self.assertEqual(parsed["missing_claims"], 2)
         self.assertIsNone(web_app._parse_answer_evaluation(json.dumps({
             "accuracy_score": 101,
             "relevance_score": 92,
@@ -1840,6 +2097,14 @@ class WebsiteChatResponseTests(unittest.TestCase):
             "relevance_score": 92,
             "factual_claims": 2,
             "unsupported_claims": 3,
+            "missing_claims": 0,
+        })))
+        self.assertIsNone(web_app._parse_answer_evaluation(json.dumps({
+            "accuracy_score": 87,
+            "relevance_score": 92,
+            "factual_claims": 2,
+            "unsupported_claims": 1,
+            "missing_claims": -1,
         })))
 
     def test_assistant_evaluation_summary_is_collector_scoped_and_claim_weighted(self):
@@ -1855,14 +2120,15 @@ class WebsiteChatResponseTests(unittest.TestCase):
                     """
                     INSERT INTO assistant_answer_evaluations
                         (collector_id, status, accuracy_score, relevance_score,
-                         factual_claims, unsupported_claims, evaluator_model, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                         factual_claims, unsupported_claims, missing_claims,
+                         evaluator_model, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
-                        (18, "scored", 80, 90, 5, 2, "test-model", now),
-                        (18, "scored", 100, 70, 0, 0, "test-model", now),
-                        (18, "pending", None, None, None, None, "test-model", now),
-                        (19, "scored", 0, 0, 10, 10, "test-model", now),
+                        (18, "scored", 80, 90, 5, 2, 2, "test-model", now),
+                        (18, "scored", 100, 70, 5, 0, None, "test-model", now),
+                        (18, "pending", None, None, None, None, None, "test-model", now),
+                        (19, "scored", 0, 0, 10, 10, 0, "test-model", now),
                     ],
                 )
 
@@ -1872,9 +2138,58 @@ class WebsiteChatResponseTests(unittest.TestCase):
         self.assertEqual(summary["pendingAnswers"], 1)
         self.assertEqual(summary["accuracy"], 90)
         self.assertEqual(summary["relevance"], 80)
-        self.assertEqual(summary["hallucinationRate"], 40)
-        self.assertEqual(summary["factualClaims"], 5)
+        self.assertEqual(summary["hallucinationRate"], 20)
+        self.assertEqual(summary["precision"], 80)
+        self.assertEqual(summary["recall"], 60)
+        self.assertEqual(summary["recallEvaluatedAnswers"], 1)
+        self.assertEqual(summary["missingClaims"], 2)
+        self.assertEqual(summary["factualClaims"], 10)
         self.assertEqual(summary["unsupportedClaims"], 2)
+
+    def test_assistant_evaluation_database_adds_recall_column_to_existing_table(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "evaluations.sqlite3"
+            with closing(incident_dashboard.connect_database(str(database_path))) as connection, connection:
+                connection.execute(
+                    """
+                    CREATE TABLE assistant_answer_evaluations (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        collector_id INTEGER NOT NULL,
+                        status TEXT NOT NULL,
+                        accuracy_score REAL,
+                        relevance_score REAL,
+                        factual_claims INTEGER,
+                        unsupported_claims INTEGER,
+                        evaluator_model TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        completed_at TEXT
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO assistant_answer_evaluations
+                        (collector_id, status, evaluator_model, created_at)
+                    VALUES (18, 'pending', 'test-model', ?)
+                    """,
+                    (datetime.now(timezone.utc).isoformat(timespec="seconds"),),
+                )
+
+            incident_dashboard.initialize_database(str(database_path))
+
+            with closing(incident_dashboard.connect_database(str(database_path))) as connection:
+                columns = {
+                    row["name"]
+                    for row in connection.execute(
+                        "PRAGMA table_info(assistant_answer_evaluations)"
+                    )
+                }
+                row = connection.execute(
+                    "SELECT missing_claims FROM assistant_answer_evaluations"
+                ).fetchone()
+
+        self.assertIn("missing_claims", columns)
+        self.assertIsNone(row["missing_claims"])
 
     def test_assistant_evaluation_worker_scores_against_retrieved_evidence(self):
         evaluator_output = json.dumps({
@@ -1882,6 +2197,7 @@ class WebsiteChatResponseTests(unittest.TestCase):
             "relevance_score": 94,
             "factual_claims": 4,
             "unsupported_claims": 1,
+            "missing_claims": 2,
         })
         calls = []
         fake_evaluator = SimpleNamespace(
@@ -1918,10 +2234,13 @@ class WebsiteChatResponseTests(unittest.TestCase):
             summary = web_app._assistant_evaluation_summary(18)
 
         self.assertIn("reference_evidence", calls[0][-1]["content"])
+        self.assertIn("missing_claims", calls[0][0]["content"])
         self.assertEqual(summary["evaluatedAnswers"], 1)
         self.assertEqual(summary["accuracy"], 88)
         self.assertEqual(summary["relevance"], 94)
         self.assertEqual(summary["hallucinationRate"], 25)
+        self.assertEqual(summary["precision"], 75)
+        self.assertEqual(summary["recall"], 60)
 
     def test_user_link_extraction_searches_official_subdomains_for_short_page_shells(self):
         page_url = "https://www.tn.gov.in/go.php?dep_id=Mg==&year=MjAyNg=="
@@ -2204,15 +2523,159 @@ class WebsiteChatResponseTests(unittest.TestCase):
         self.assertIn("news.google.com", requested_domains)
         self.assertEqual(approved_request.call_count, 2)
 
+    def test_tavily_search_scopes_sources_to_selected_district(self):
+        search_response = SimpleNamespace(json=lambda: {
+            "results": [
+                {
+                    "title": "Chennai district services",
+                    "url": "https://chennai.nic.in/revenue/",
+                    "content": "Chennai district information.",
+                },
+                {
+                    "title": "Greater Chennai Corporation water services",
+                    "url": "https://chennaicorporation.gov.in/gcc/water/",
+                    "content": "Chennai water services.",
+                },
+                {
+                    "title": "Madurai district services",
+                    "url": "https://madurai.nic.in/revenue/",
+                    "content": "Madurai district information.",
+                },
+                {
+                    "title": "Tamil Nadu Assembly",
+                    "url": "https://tnla.neva.gov.in/",
+                    "content": "Statewide legislative information.",
+                },
+            ]
+        })
+        extract_response = SimpleNamespace(json=lambda: {
+            "results": [
+                {
+                    "url": "https://chennai.nic.in/revenue/",
+                    "raw_content": "Extracted Chennai district information.",
+                },
+                {
+                    "url": "https://chennaicorporation.gov.in/gcc/water/",
+                    "raw_content": "Extracted Chennai water services.",
+                },
+                {
+                    "url": "https://madurai.nic.in/revenue/",
+                    "raw_content": "Extracted Madurai district information.",
+                },
+                {
+                    "url": "https://tnla.neva.gov.in/",
+                    "raw_content": "Extracted statewide legislative information.",
+                },
+            ]
+        })
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "test-key"}), patch.object(
+            web_app, "_approved_request", side_effect=[search_response, extract_response]
+        ) as approved_request:
+            excerpts, notice = web_app._tavily_web_search(
+                "water supply", district="Chennai"
+            )
+
+        self.assertIsNone(notice)
+        self.assertEqual(
+            [excerpt["source_name"] for excerpt in excerpts],
+            [
+                "NIC Portal - Chennai District",
+                "Greater Chennai Corporation",
+                "Tamil Nadu Legislative Assembly (NeVA)",
+            ],
+        )
+        search_payload = approved_request.call_args_list[0].kwargs["json_body"]
+        self.assertEqual(search_payload["query"], "Chennai district water supply")
+        requested_domains = search_payload["include_domains"]
+        self.assertIn("chennai.nic.in", requested_domains)
+        self.assertIn("chennaicorporation.gov.in", requested_domains)
+        self.assertIn("tnla.neva.gov.in", requested_domains)
+        self.assertNotIn("madurai.nic.in", requested_domains)
+        self.assertNotIn("maduraicorporation.co.in", requested_domains)
+        extracted_urls = approved_request.call_args_list[1].kwargs["json_body"]["urls"]
+        self.assertNotIn("https://madurai.nic.in/revenue/", extracted_urls)
+
+    def test_chat_filters_local_index_sources_to_selected_district(self):
+        payload = {
+            "response_type": "text",
+            "title": "Chennai water services",
+            "summary": "Official information is available.",
+            "answer": "The Greater Chennai Corporation handles local water services.",
+            "visualization_type": "none",
+            "visualization_data": {},
+            "key_observations": [],
+            "priority_alerts": [],
+            "sources": [],
+            "last_updated": "",
+        }
+        calls = []
+
+        def fake_invoke(messages):
+            calls.extend(messages)
+            return SimpleNamespace(content=json.dumps(payload))
+
+        class FakeIndex:
+            def search(self, *_args, **_kwargs):
+                return [
+                    {
+                        "source_id": "district_portal",
+                        "title": "Madurai services",
+                        "url": "https://madurai.nic.in/",
+                        "text": "Madurai-only evidence.",
+                        "evidence_level": "official",
+                    },
+                    {
+                        "source_id": "chennai_district_portal",
+                        "title": "Chennai services",
+                        "url": "https://chennai.nic.in/",
+                        "text": "Chennai-only evidence.",
+                        "evidence_level": "official",
+                    },
+                    {
+                        "source_id": "tn_legislative_assembly",
+                        "title": "Tamil Nadu Assembly",
+                        "url": "https://tnla.neva.gov.in/",
+                        "text": "Statewide evidence.",
+                        "evidence_level": "official",
+                    },
+                ]
+
+        fake_llm = SimpleNamespace(invoke=fake_invoke)
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            web_app, "DATABASE_PATH", Path(temp_dir) / "chat.sqlite3"
+        ), patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}), patch.object(
+            web_app.district_index, "load_index", return_value=FakeIndex()
+        ), patch.object(
+            web_app, "_tavily_web_search", return_value=([], None)
+        ) as tavily_search, patch(
+            "langchain_groq.ChatGroq", return_value=fake_llm
+        ), patch.object(web_app, "_queue_assistant_evaluation", return_value=73):
+            response = web_app._chat_response({
+                "question": "What water services are available?",
+                "district": "Chennai",
+            })
+
+        evidence_prompt = calls[-1]["content"]
+        self.assertIn("Chennai-only evidence.", evidence_prompt)
+        self.assertIn("Statewide evidence.", evidence_prompt)
+        self.assertNotIn("Madurai-only evidence.", evidence_prompt)
+        cited_urls = [source["url"] for source in response["sources"]]
+        self.assertIn("https://chennai.nic.in/", cited_urls)
+        self.assertIn("https://tnla.neva.gov.in/", cited_urls)
+        self.assertNotIn("https://madurai.nic.in/", cited_urls)
+        tavily_search.assert_called_once_with(
+            "What water services are available?", "Chennai"
+        )
+
     def test_unlinked_question_includes_tavily_evidence_and_citation(self):
         payload = {
             "response_type": "text",
             "title": "Source summary",
-            "summary": "A result was found on an approved website.",
-            "answer": "The district portal provides the requested information.",
+            "summary": "The district portal provides the requested information [1].",
+            "answer": "Its official page contains details relevant to the question [1].",
             "visualization_type": "none",
             "visualization_data": {},
-            "key_observations": [],
+            "key_observations": ["The page is an approved official source [1]."],
             "priority_alerts": [],
             "sources": [],
             "last_updated": "",
@@ -2246,13 +2709,16 @@ class WebsiteChatResponseTests(unittest.TestCase):
             )
 
         self.assertIn("Retrieved information from the district portal.", calls[0][-1]["content"])
+        self.assertIn("Source references: [1]", calls[0][-1]["content"])
+        self.assertIn("cite every external factual statement", calls[0][0]["content"])
         self.assertEqual(response["sources"][0]["url"], "https://madurai.nic.in/department/")
+        self.assertEqual(response["sources"][0]["citation_id"], "1")
         self.assertEqual(response["evaluation"], {"status": "pending", "id": 73})
         queue_evaluation.assert_called_once()
         self.assertEqual(queue_evaluation.call_args.args[:3], (
             18,
             "What information is on the district portal?",
-            "The district portal provides the requested information.",
+            "Its official page contains details relevant to the question [1].",
         ))
         self.assertIn("Retrieved information from the district portal.", queue_evaluation.call_args.args[3])
 
@@ -2518,6 +2984,123 @@ class WebsiteChatResponseTests(unittest.TestCase):
         self.assertEqual(response["response_type"], "text")
         self.assertIn("could not verify", response["answer"])
         self.assertIn("Do not fill evidence gaps from general knowledge", calls[0][0]["content"])
+
+
+class AssistantRetrievalTests(unittest.TestCase):
+    def test_retrieval_queries_add_focused_and_district_context_variants(self):
+        queries = web_app._assistant_retrieval_queries(
+            "Could you explain recent flood reports in Madurai district?",
+            "Madurai",
+        )
+
+        self.assertEqual(queries[0], "Could you explain recent flood reports in Madurai district?")
+        self.assertTrue(any("flood" in query and "report" in query for query in queries[1:]))
+        self.assertTrue(any(query.lower().startswith("madurai ") for query in queries[1:]))
+
+    def test_incident_evidence_is_limited_to_query_relevant_records(self):
+        reports = [
+            {
+                "title": "Madurai flood report",
+                "description": "Heavy rain caused flooding near the river.",
+                "category": "flood_rain",
+                "district": "Madurai",
+                "published_at": "2026-11-27T09:00:00+00:00",
+            },
+            {
+                "title": "Madurai fire report",
+                "description": "A fire damaged a warehouse.",
+                "category": "fire",
+                "district": "Madurai",
+                "published_at": "2026-11-27T10:00:00+00:00",
+            },
+        ]
+
+        results = web_app._rank_incident_evidence(
+            "Recent flood incidents in Madurai", reports, "Madurai"
+        )
+
+        self.assertEqual([report["category"] for report in results], ["flood_rain"])
+
+    def test_general_questions_do_not_attach_incident_statistics(self):
+        self.assertFalse(
+            web_app._query_uses_incident_data(
+                "Explain the Agriculture Department's seed support schemes."
+            )
+        )
+        self.assertTrue(
+            web_app._query_uses_incident_data(
+                "Summarize reported flood incidents in Madurai."
+            )
+        )
+        self.assertTrue(web_app._query_uses_incident_data("மதுரையில் வெள்ளம் பற்றிய தகவல்"))
+
+    def test_general_chat_does_not_retrieve_or_append_incident_data(self):
+        payload = {
+            "response_type": "text",
+            "title": "Agriculture schemes",
+            "summary": "",
+            "answer": "The retrieved sources describe agriculture support.",
+            "visualization_type": "none",
+            "visualization_data": {},
+            "key_observations": [],
+            "priority_alerts": [],
+            "sources": [],
+            "last_updated": "",
+        }
+        calls = []
+        fake_llm = SimpleNamespace(
+            invoke=lambda messages: (
+                calls.append(messages) or SimpleNamespace(content=json.dumps(payload))
+            )
+        )
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            web_app, "DATABASE_PATH", Path(temp_dir) / "chat.sqlite3"
+        ), patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}), patch.object(
+            web_app.district_index, "load_index", return_value=None
+        ), patch.object(
+            web_app, "_tavily_web_search", return_value=([], None)
+        ), patch.object(
+            web_app, "_chat_visualization_data"
+        ) as structured_data, patch.object(
+            web_app, "_latest_database_evidence"
+        ) as incident_records, patch(
+            "langchain_groq.ChatGroq", return_value=fake_llm
+        ):
+            web_app._chat_response({
+                "question": "Explain the Agriculture Department seed support scheme."
+            })
+
+        structured_data.assert_not_called()
+        incident_records.assert_not_called()
+        self.assertNotIn("Calculated local incident summary", calls[0][-1]["content"])
+        self.assertIn("No matching local source passages", calls[0][-1]["content"])
+
+    def test_hybrid_index_searches_focused_query_variants(self):
+        chunks = [
+            {
+                "id": 0,
+                "title": "Agriculture support",
+                "text": "Farmers can receive a seed subsidy through the agriculture scheme.",
+                "url": "https://example.gov.in/agriculture",
+            },
+            {
+                "id": 1,
+                "title": "Road repair",
+                "text": "The highways department maintains bridges and road surfaces.",
+                "url": "https://example.gov.in/highways",
+            },
+        ]
+        index = web_app.district_index.HybridIndex(chunks)
+
+        baseline = index.search("unrelated question", k=2)
+        expanded = index.search(
+            "unrelated question",
+            k=2,
+            query_variants=["agriculture seed subsidy"],
+        )
+
+        self.assertEqual(baseline, [])
+        self.assertEqual([hit["id"] for hit in expanded], [0])
 
 
 if __name__ == "__main__":

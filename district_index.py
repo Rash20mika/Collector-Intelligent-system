@@ -348,44 +348,74 @@ class HybridIndex:
                     scores[i] += weight * idf * f * (k1 + 1) / (f + k1 * (1 - b + b * self.dl[i] / self.avg_len))
         return scores
 
-    def search(self, query: str, k: int = 5, aliases: Dict[str, List[str]] = None) -> List[Dict[str, Any]]:
-        # spelling variants (e.g. Thirumangalam / Tirumangalam): add the other spellings
-        lowered = query.lower()
-        extra = []
-        for canonical_name, alts in (aliases or {}).items():
-            names = [canonical_name] + list(alts or [])
-            if any(re.search(rf"\b{re.escape(n.lower())}\b", lowered) for n in names):
-                extra.extend(names)
-        expanded = f"{query} {' '.join(extra)}" if extra else query
+    def search(
+        self,
+        query: str,
+        k: int = 5,
+        aliases: Optional[Dict[str, List[str]]] = None,
+        query_variants: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        queries = []
+        seen_queries = set()
+        for value in [query, *(query_variants or [])]:
+            normalized = str(value or "").strip()
+            key = normalized.casefold()
+            if normalized and key not in seen_queries:
+                seen_queries.add(key)
+                queries.append(normalized)
+        if not queries or k <= 0 or not self.chunks:
+            return []
 
-        kw_scores = self._bm25(tokenize(expanded))
-        kw_rank = [i for i in sorted(range(len(kw_scores)), key=lambda i: -kw_scores[i])
-                   if kw_scores[i] > 0][:30]
+        expanded_queries = []
+        for value in queries:
+            extra = []
+            lowered = value.lower()
+            for canonical_name, alts in (aliases or {}).items():
+                names = [canonical_name] + list(alts or [])
+                if any(re.search(rf"\b{re.escape(name.lower())}\b", lowered) for name in names):
+                    extra.extend(names)
+            expanded = f"{value} {' '.join(extra)}" if extra else value
+            expanded_queries.append(expanded)
 
-        sem_rank, cos = [], {}
+        query_vectors = None
         if self.embeddings is not None and self.embedder:
-            import numpy as np
-            qv = self.embedder([expanded])[0]
-            sims = self.embeddings @ qv
-            for i in np.argsort(-sims)[:30]:
-                if sims[i] >= MIN_COSINE:
-                    sem_rank.append(int(i))
-                    cos[int(i)] = float(sims[i])
+            query_vectors = self.embedder(expanded_queries)
 
         fused: Dict[int, float] = {}
-        for rank_list in (kw_rank, sem_rank):
-            for pos, i in enumerate(rank_list):
-                fused[i] = fused.get(i, 0.0) + 1.0 / (60 + pos + 1)  # reciprocal rank fusion
-        top = sorted(fused, key=lambda i: -fused[i])
+        matched_by: Dict[int, set] = defaultdict(set)
+        for query_number, expanded in enumerate(expanded_queries):
+            kw_scores = self._bm25(tokenize(expanded))
+            kw_rank = [
+                i for i in sorted(range(len(kw_scores)), key=lambda i: -kw_scores[i])
+                if kw_scores[i] > 0
+            ][:30]
+            sem_rank = []
+            if query_vectors is not None:
+                import numpy as np
+                sims = self.embeddings @ query_vectors[query_number]
+                sem_rank = [
+                    int(i) for i in np.argsort(-sims)[:30] if sims[i] >= MIN_COSINE
+                ]
+
+            for channel, rank_list in (("keyword", kw_rank), ("semantic", sem_rank)):
+                for position, chunk_index in enumerate(rank_list):
+                    fused[chunk_index] = (
+                        fused.get(chunk_index, 0.0) + 1.0 / (60 + position + 1)
+                    )
+                    matched_by[chunk_index].add(channel)
 
         hits, per_url = [], Counter()
-        for i in top:
-            c = self.chunks[i]
-            if per_url[c["url"]] >= 2:  # avoid one page filling every slot
+        for i in sorted(fused, key=lambda chunk_index: (-fused[chunk_index], chunk_index)):
+            chunk = self.chunks[i]
+            url = chunk.get("url", "")
+            if per_url[url] >= 2:
                 continue
-            per_url[c["url"]] += 1
-            hits.append({**c, "score": round(fused[i], 4),
-                         "matched_by": [n for n, lst in (("keyword", kw_rank), ("semantic", sem_rank)) if i in lst]})
+            per_url[url] += 1
+            hits.append({
+                **chunk,
+                "score": round(fused[i], 4),
+                "matched_by": sorted(matched_by[i]),
+            })
             if len(hits) >= k:
                 break
         return hits

@@ -13,6 +13,7 @@ sources:
   district_portal:
     max_pages: 500
     name: NIC Portal - Madurai District
+    district: Madurai
     type: official_page
     url: https://madurai.nic.in
     domains: [madurai.nic.in]
@@ -28,6 +29,7 @@ sources:
   madurai_departments:
     max_pages: 100
     name: Madurai District Departments (NIC)
+    district: Madurai
     type: official_page
     url: https://madurai.nic.in/departments/
     domains: [madurai.nic.in]
@@ -38,6 +40,7 @@ sources:
   helpline_portal:
     max_pages: 50
     name: Madurai District Helpline Portal (NIC)
+    district: Madurai
     type: official_page
     url: https://madurai.nic.in/helpline/
     domains: [madurai.nic.in]
@@ -48,6 +51,7 @@ sources:
   imd_madurai:
     index: false   # live weather: answered by the live IMD worker; a saved copy would go stale
     name: India Meteorological Department (IMD) - Madurai
+    district: Madurai
     type: official_page
     url: https://city.imd.gov.in/citywx/city_weather_test_try_warnings.php?id=43360
     domains: [city.imd.gov.in]
@@ -58,6 +62,7 @@ sources:
   maduraicorporation:
     max_pages: 500
     name: Madurai Corporation
+    district: Madurai
     type: official_page
     url: https://maduraicorporation.co.in/
     search_url: https://maduraicorporation.co.in/wp-json/wp/v2/search
@@ -66,6 +71,28 @@ sources:
     evidence_level: official
     enabled: true
     approved_by: "DEMO - confirm with Collector's office"
+
+  chennai_district_portal:
+    max_pages: 500
+    name: NIC Portal - Chennai District
+    district: Chennai
+    type: official_page
+    url: https://chennai.nic.in/
+    domains: [chennai.nic.in]
+    evidence_level: official
+    enabled: true
+    approved_by: "Public Chennai District Administration portal"
+
+  greater_chennai_corporation:
+    max_pages: 500
+    name: Greater Chennai Corporation
+    district: Chennai
+    type: official_page
+    url: https://chennaicorporation.gov.in/gcc/
+    domains: [chennaicorporation.gov.in]
+    evidence_level: official
+    enabled: true
+    approved_by: "Public Greater Chennai Corporation portal"
 
   times_of_india:
     max_pages: 100   # news site: very large, content changes hourly
@@ -140,6 +167,7 @@ sources:
   hindu_madurai:
     max_pages: 100   # news site: RSS feed + article pages
     name: The Hindu - Madurai
+    district: Madurai
     type: news_rss
     url: https://www.thehindu.com/news/cities/Madurai/feeder/default.rss
     domains: [www.thehindu.com, thehindu.com]

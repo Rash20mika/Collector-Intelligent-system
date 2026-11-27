@@ -224,7 +224,7 @@
             <section class="page-heading" aria-labelledby="publicHeading">
               <div>
                 <p class="eyebrow">RESIDENT ISSUE PORTAL</p>
-                <h1 id="publicHeading">Report a local issue</h1>
+                <h1 id="publicHeading" tabindex="-1">Report a local issue</h1>
                 <p class="page-subtitle" id="publicDistrictSummary">Your reports are routed to your registered district.</p>
               </div>
             </section>
@@ -234,6 +234,7 @@
             </div>
             <div class="notice notice-error" id="publicIssueError" role="alert" hidden></div>
             <div class="notice notice-success" id="publicIssueMessage" role="status" hidden></div>
+            <p class="public-issue-ai-note">AI translates Tamil reports into English and suggests one responsible department for Collector review.</p>
             <div class="public-workspace-panels">
               <section class="task-editor-card public-issue-form-card" aria-labelledby="publicIssueFormHeading">
                 <div class="task-editor-heading">
@@ -247,6 +248,15 @@
                   <input id="publicIssueArea" name="area_name" required maxlength="160" placeholder="Area or neighbourhood">
                   <label for="publicIssueDescription">What is the issue?</label>
                   <textarea id="publicIssueDescription" name="description" rows="4" maxlength="5000" required placeholder="Describe what is happening and where it affects the community…"></textarea>
+                  <div class="public-issue-voice">
+                    <p>Speak in English or Tamil; the language is detected automatically.</p>
+                    <div class="public-issue-voice-controls">
+                      <button class="button button-secondary" id="publicIssueRecordButton" type="button">Record voice</button>
+                      <label class="button button-secondary upload-button" for="publicIssueAudioUpload">Upload audio</label>
+                      <input id="publicIssueAudioUpload" type="file" accept="audio/*" hidden>
+                    </div>
+                    <p class="voice-message" id="publicIssueVoiceMessage" role="status" aria-live="polite">Your transcript will appear in the description for review.</p>
+                  </div>
                   <p class="public-issue-category-preview" id="publicIssueCategoryPreview" aria-live="polite" hidden></p>
                   <p class="task-form-message" id="publicIssueFormMessage" aria-live="polite"></p>
                   <div class="task-form-actions">
@@ -273,8 +283,7 @@
             <nav class="section-nav" aria-label="Main navigation">
               <a class="section-nav-link is-current" href="#overview">Overview</a>
               <a class="section-nav-link" href="#districts">District situation</a>
-              <a class="section-nav-link" href="#assistant">Intelligence assistant</a>
-              <a class="section-nav-link" href="#knowledge-index">Knowledge index</a>
+              <button class="section-nav-link section-nav-button" id="openCollectorAssistantFromNav" type="button">Intelligence assistant</button>
             </nav>
 
         <section class="page-heading" id="overview" aria-labelledby="collectorGreeting">
@@ -287,10 +296,6 @@
           </button>
         </section>
 
-        <div class="notice notice-caution" role="note">
-          <span class="notice-icon" aria-hidden="true">i</span>
-          <p><strong>Evidence note</strong> Reported news is unverified and is not an official incident register. A missing report does not mean an incident did not occur.</p>
-        </div>
         <div class="notice notice-error" id="pageError" role="alert" hidden></div>
         <div class="notice notice-success" id="refreshMessage" role="status" hidden></div>
 
@@ -298,9 +303,7 @@
           <section class="minutes-launch-card" aria-labelledby="collectorMinutesCardHeading">
             <div class="minutes-launch-icon" aria-hidden="true">▤</div>
             <div>
-              <p class="eyebrow">MEETING RECORDS</p>
               <h2 id="collectorMinutesCardHeading">Minutes of Meeting</h2>
-              <p>Ask questions about information uploaded from previous meetings.</p>
             </div>
             <button class="button button-secondary" id="openMeetingMinutes" type="button">Open</button>
           </section>
@@ -308,11 +311,17 @@
           <section class="minutes-launch-card public-issues-launch-card" aria-labelledby="collectorPublicIssuesHeading">
             <div class="minutes-launch-icon" aria-hidden="true">◎</div>
             <div>
-              <p class="eyebrow">COMMUNITY REPORTS</p>
               <h2 id="collectorPublicIssuesHeading">Public issues</h2>
-              <p>Review the category breakdown and open reports for your district.</p>
             </div>
             <button class="button button-secondary" id="openCollectorPublicIssues" type="button">Open</button>
+          </section>
+
+          <section class="minutes-launch-card assistant-launch-card" aria-labelledby="collectorAssistantCardHeading">
+            <div class="minutes-launch-icon" aria-hidden="true">✦</div>
+            <div>
+              <h2 id="collectorAssistantCardHeading">Intelligent assistant</h2>
+            </div>
+            <button class="button button-secondary" id="openCollectorAssistant" type="button">Open AI assistant</button>
           </section>
         </div>
 
@@ -321,7 +330,7 @@
             <div class="task-heading-icon" aria-hidden="true">✓</div>
             <div>
               <p class="eyebrow">COLLECTOR'S BOARD</p>
-              <h2 id="todayTasksHeading">Today's tasks</h2>
+              <h2 id="todayTasksHeading" tabindex="-1">Today's tasks</h2>
               <p id="todayTaskDate" class="task-date">Loading today's schedule…</p>
             </div>
             <span class="task-count" id="todayTaskCount">— tasks</span>
@@ -335,7 +344,6 @@
           <article class="metric-card">
             <span class="metric-label">Reported incidents <span class="metric-period">Past 7 days</span></span>
             <strong class="metric-value" id="metricReported">—</strong>
-            <span class="metric-caption" id="metricReportedCaption">Loading your district's incident data…</span>
             <span class="metric-mark metric-mark-blue" aria-hidden="true">▤</span>
           </article>
           <article class="metric-card incident-category-card" aria-labelledby="incidentCategoryHeading">
@@ -365,17 +373,12 @@
           <article class="metric-card">
             <span class="metric-label">Data freshness</span>
             <strong class="metric-value metric-value-text" id="metricFreshness">Unknown</strong>
-            <span class="metric-caption" id="metricFreshnessCaption">Last successful source ingestion</span>
             <span class="metric-mark metric-mark-purple" aria-hidden="true">◷</span>
           </article>
           <article class="metric-card district-count-card" aria-labelledby="districtIncidentCountHeading">
             <div class="district-count-heading">
               <div>
-                <span class="metric-label">District-wise incident count</span>
-                <h2 id="districtIncidentCountHeading">Reported incidents by district</h2>
-                <p class="metric-caption" id="districtIncidentCountCaption">
-                  Counts use the same past-7-day incident data shown on the map.
-                </p>
+                <h2 id="districtIncidentCountHeading">District-wise incident count</h2>
               </div>
               <div class="district-count-total" aria-live="polite">
                 <strong id="districtIncidentTotal">—</strong>
@@ -485,83 +488,6 @@
           </div>
         </section>
 
-        <section class="content-section assistant-section" id="assistant" aria-labelledby="assistantHeading">
-          <div class="section-heading">
-            <div>
-              <p class="eyebrow">ASK THE INTELLIGENCE ASSISTANT</p>
-              <h2 id="assistantHeading">Research with source context</h2>
-              <p>Answers prioritize official information and show only the most relevant sources.</p>
-            </div>
-            <span class="assistant-availability"><span class="status-dot status-dot-green"></span> Evidence-led responses</span>
-          </div>
-          <div class="assistant-layout">
-            <div class="chat-card">
-              <div class="chat-context" id="chatContext">
-                <span class="context-icon" aria-hidden="true">⌖</span>
-                <span>Context: <strong id="chatDistrictContext">Tamil Nadu statewide</strong></span>
-                <button type="button" id="clearDistrictContext" hidden>Clear</button>
-              </div>
-              <div class="chat-messages" id="chatMessages" aria-live="polite" aria-label="Conversation">
-                <div class="assistant-welcome">
-                  <span class="welcome-mark" aria-hidden="true">TN</span>
-                  <div><strong>How can I help?</strong><p>Ask a question about district information, reported incidents or the indexed sources.</p></div>
-                </div>
-              </div>
-              <form id="chatForm" class="chat-form">
-                <label class="visually-hidden" for="chatQuestion">Ask a question about Tamil Nadu</label>
-                <textarea id="chatQuestion" rows="2" maxlength="4000" placeholder="Ask a question about Tamil Nadu…" required></textarea>
-                <div class="chat-form-actions">
-                  <div class="chat-tools">
-                    <label class="select-label" for="responseStyle">Response style</label>
-                    <select id="responseStyle">
-                      <option>Standard</option>
-                      <option>Brief summary</option>
-                      <option>Bullet points</option>
-                      <option>Table format</option>
-                      <option>Simple language</option>
-                    </select>
-                    <button class="tool-button" id="toggleLinks" type="button" aria-expanded="false" aria-controls="linksPanel">Explore links</button>
-                  </div>
-                  <button class="button button-primary send-button" id="sendQuestion" type="submit">Ask <span aria-hidden="true">↑</span></button>
-                </div>
-              </form>
-              <div class="links-panel" id="linksPanel" hidden>
-                <label for="userLinks">Public HTTPS links <span>(up to 5, one per line)</span></label>
-                <textarea id="userLinks" rows="3" maxlength="12000" placeholder="https://example.gov.in/report"></textarea>
-                <p>Page text is extracted through the configured Tavily service. Leave blank to use the local index and incident records.</p>
-              </div>
-              <div class="voice-panel">
-                <div class="voice-panel-label"><span class="voice-icon" aria-hidden="true">◖</span><span>Voice question <small>English or Tamil</small></span></div>
-                <div class="voice-controls">
-                  <button class="button button-outline button-small" id="recordButton" type="button">Start recording</button>
-                  <label class="upload-button" for="audioUpload">Upload audio</label>
-                  <input id="audioUpload" type="file" accept=".flac,.mp3,.mp4,.mpeg,.mpga,.m4a,.ogg,.wav,.webm,audio/*" hidden>
-                </div>
-                <p id="voiceMessage" class="voice-message" aria-live="polite">Audio is transcribed with the configured speech service.</p>
-              </div>
-            </div>
-
-            <aside class="assistant-aside">
-              <div class="quick-questions-card">
-                <div class="aside-card-heading"><span class="aside-icon" aria-hidden="true">✦</span><h3>Suggested questions</h3></div>
-                <button class="suggestion" type="button">Which districts have recent flood or heavy-rain reports?</button>
-                <button class="suggestion" type="button">Summarize reported incidents across Tamil Nadu in the last 7 days</button>
-                <button class="suggestion" type="button">What emergency helpline numbers are available?</button>
-                <button class="suggestion" type="button">What weather warnings has IMD issued for Madurai?</button>
-                <button class="suggestion" type="button">Show the latest commodity prices and arrivals in Madurai</button>
-                <p class="suggestion-note">Answers use available official data and clearly label reported, unverified information.</p>
-              </div>
-              <div class="index-card" id="knowledge-index">
-                <div class="aside-card-heading"><span class="aside-icon aside-icon-green" aria-hidden="true">⌕</span><h3>Local knowledge index</h3></div>
-                <p id="indexSummary" class="aside-description">Checking index status…</p>
-                <p id="indexMessage" class="index-message" aria-live="polite"></p>
-                <button class="button button-secondary button-wide" id="rebuildIndexButton" type="button">Rebuild local index</button>
-                <p class="index-footnote">Builds a searchable index of enabled, approved sources. This may take some time.</p>
-              </div>
-            </aside>
-          </div>
-        </section>
-
         <section class="pa-approval-card" id="paApprovalCard" aria-labelledby="paApprovalHeading" hidden>
           <div class="compact-section-heading">
             <div>
@@ -576,35 +502,6 @@
           <div class="pa-approval-list" id="paApprovalList" aria-live="polite"></div>
         </section>
 
-        <section class="content-section assistant-evaluation-section" id="assistantEvaluation" aria-labelledby="assistantEvaluationHeading">
-          <div class="section-heading">
-            <div>
-              <p class="eyebrow">ASSISTANT QUALITY CHECK</p>
-              <h2 id="assistantEvaluationHeading">AI answer evaluation</h2>
-              <p>Automated estimates over the past 30 days, comparing Collector assistant answers with the evidence retrieved for each question.</p>
-            </div>
-            <span class="evaluation-count" id="evaluationCount" aria-live="polite">Loading evaluation results…</span>
-          </div>
-          <div class="evaluation-grid" aria-live="polite">
-            <article class="evaluation-metric evaluation-accuracy">
-              <span class="evaluation-label">Answer accuracy</span>
-              <strong class="evaluation-value" id="evaluationAccuracy">—</strong>
-              <span class="evaluation-description">Evidence-supported factual content</span>
-            </article>
-            <article class="evaluation-metric evaluation-relevance">
-              <span class="evaluation-label">Answer relevance</span>
-              <strong class="evaluation-value" id="evaluationRelevance">—</strong>
-              <span class="evaluation-description">Directness and coverage of the question</span>
-            </article>
-            <article class="evaluation-metric evaluation-hallucination">
-              <span class="evaluation-label">Hallucination rate</span>
-              <strong class="evaluation-value" id="evaluationHallucination">—</strong>
-              <span class="evaluation-description">Factual claims unsupported by retrieved evidence</span>
-            </article>
-          </div>
-          <p class="evaluation-note" id="evaluationNote" aria-live="polite">Scores are estimates from the configured Groq model, not human-verified ground truth. Questions and answers are not stored with these metrics.</p>
-        </section>
-
         <footer class="site-footer">
           <div class="footer-rule"></div>
           <div class="footer-main">
@@ -616,11 +513,127 @@
         </footer>
           </div>
 
+          <section class="collector-assistant-page" id="collectorAssistantPage" hidden>
+            <div class="page-heading">
+              <div>
+                <p class="eyebrow">AI RESEARCH</p>
+                <h1 id="collectorAssistantPageHeading" tabindex="-1">Intelligent assistant</h1>
+                <p class="page-subtitle">Ask a question, explore links, and review source-grounded responses.</p>
+              </div>
+              <button class="button button-outline" id="backFromCollectorAssistant" type="button">Back to Collector site</button>
+            </div>
+            <section class="content-section assistant-section" id="assistant" aria-labelledby="assistantHeading">
+              <div class="section-heading">
+                <div>
+                  <p class="eyebrow">ASK THE INTELLIGENCE ASSISTANT</p>
+                  <h2 id="assistantHeading">Research with source context</h2>
+                  <p>Answers include a direct response, key points, numbered citations, and source links. Unsupported details are clearly flagged.</p>
+                </div>
+                <span class="assistant-availability"><span class="status-dot status-dot-green"></span> Evidence-led responses</span>
+              </div>
+              <div class="assistant-layout">
+                <div class="chat-card">
+                  <div class="chat-context" id="chatContext">
+                    <span class="context-icon" aria-hidden="true">⌖</span>
+                    <span>Context: <strong id="chatDistrictContext">Tamil Nadu statewide</strong></span>
+                    <button type="button" id="clearDistrictContext" hidden>Clear</button>
+                  </div>
+                  <div class="chat-messages" id="chatMessages" aria-live="polite" aria-label="Conversation">
+                    <div class="assistant-welcome">
+                      <span class="welcome-mark" aria-hidden="true">TN</span>
+                      <div><strong>How can I help?</strong><p>Ask a question about district information, reported incidents or the indexed sources.</p></div>
+                    </div>
+                  </div>
+                  <form id="chatForm" class="chat-form">
+                    <label class="visually-hidden" for="chatQuestion">Ask a question about Tamil Nadu</label>
+                    <textarea id="chatQuestion" rows="2" maxlength="4000" placeholder="Ask a question about Tamil Nadu…" required></textarea>
+                    <div class="chat-form-actions">
+                      <div class="chat-tools">
+                        <label class="select-label" for="responseStyle">Response style</label>
+                        <select id="responseStyle">
+                          <option>Standard</option>
+                          <option>Brief summary</option>
+                          <option>Bullet points</option>
+                          <option>Table format</option>
+                          <option>Simple language</option>
+                        </select>
+                        <button class="tool-button" id="toggleLinks" type="button" aria-expanded="false" aria-controls="linksPanel">Explore links</button>
+                      </div>
+                      <button class="button button-primary send-button" id="sendQuestion" type="submit">Ask <span aria-hidden="true">↑</span></button>
+                    </div>
+                  </form>
+                  <div class="links-panel" id="linksPanel" hidden>
+                    <label for="userLinks">Public HTTPS links <span>(up to 5, one per line)</span></label>
+                    <textarea id="userLinks" rows="3" maxlength="12000" placeholder="https://example.gov.in/report"></textarea>
+                    <p>Page text is extracted through the configured Tavily service. Leave blank to use the local index and incident records.</p>
+                  </div>
+                  <div class="voice-panel">
+                    <div class="voice-panel-label"><span class="voice-icon" aria-hidden="true">◖</span><span>Voice question <small>English or Tamil</small></span></div>
+                    <div class="voice-controls">
+                      <button class="button button-outline button-small" id="recordButton" type="button">Start recording</button>
+                      <label class="upload-button" for="audioUpload">Upload audio</label>
+                      <input id="audioUpload" type="file" accept=".flac,.mp3,.mp4,.mpeg,.mpga,.m4a,.ogg,.wav,.webm,audio/*" hidden>
+                    </div>
+                    <p id="voiceMessage" class="voice-message" aria-live="polite">Audio is transcribed with the configured speech service.</p>
+                  </div>
+                </div>
+
+                <aside class="assistant-aside">
+                  <div class="index-card" id="knowledge-index">
+                    <div class="aside-card-heading"><span class="aside-icon aside-icon-green" aria-hidden="true">⌕</span><h3>Local knowledge index</h3></div>
+                    <p id="indexSummary" class="aside-description">Checking index status…</p>
+                    <p id="indexMessage" class="index-message" aria-live="polite"></p>
+                    <button class="button button-secondary button-wide" id="rebuildIndexButton" type="button">Rebuild local index</button>
+                    <p class="index-footnote">Builds a searchable index of enabled, approved sources. This may take some time.</p>
+                  </div>
+                </aside>
+              </div>
+            </section>
+            <section class="content-section assistant-evaluation-section" id="assistantEvaluation" aria-labelledby="assistantEvaluationHeading">
+              <div class="section-heading">
+                <div>
+                  <p class="eyebrow">ASSISTANT QUALITY CHECK</p>
+                  <h2 id="assistantEvaluationHeading">AI answer evaluation</h2>
+                  <p>Automated estimates over the past 30 days, comparing Collector assistant answers with the evidence retrieved for each question.</p>
+                </div>
+                <span class="evaluation-count" id="evaluationCount" aria-live="polite">Loading evaluation results…</span>
+              </div>
+              <div class="evaluation-grid" aria-live="polite">
+                <article class="evaluation-metric evaluation-accuracy">
+                  <span class="evaluation-label">Answer accuracy</span>
+                  <strong class="evaluation-value" id="evaluationAccuracy">—</strong>
+                  <span class="evaluation-description">Evidence-supported factual content</span>
+                </article>
+                <article class="evaluation-metric evaluation-relevance">
+                  <span class="evaluation-label">Answer relevance</span>
+                  <strong class="evaluation-value" id="evaluationRelevance">—</strong>
+                  <span class="evaluation-description">Directness and coverage of the question</span>
+                </article>
+                <article class="evaluation-metric evaluation-hallucination">
+                  <span class="evaluation-label">Hallucination rate</span>
+                  <strong class="evaluation-value" id="evaluationHallucination">—</strong>
+                  <span class="evaluation-description">Factual claims unsupported by retrieved evidence</span>
+                </article>
+                <article class="evaluation-metric evaluation-precision">
+                  <span class="evaluation-label">Answer precision</span>
+                  <strong class="evaluation-value" id="evaluationPrecision">—</strong>
+                  <span class="evaluation-description">Supported claims ÷ all factual answer claims</span>
+                </article>
+                <article class="evaluation-metric evaluation-recall">
+                  <span class="evaluation-label">Answer recall</span>
+                  <strong class="evaluation-value" id="evaluationRecall">—</strong>
+                  <span class="evaluation-description">Supported claims ÷ supported plus omitted facts</span>
+                </article>
+              </div>
+              <p class="evaluation-note" id="evaluationNote" aria-live="polite">Scores are estimates from the configured Groq model, not human-verified ground truth. Recall is measured only for evaluations that count omitted evidence-backed facts. Questions and answers are not stored with these metrics.</p>
+            </section>
+          </section>
+
           <section class="meeting-minutes-page" id="collectorMinutesPage" aria-labelledby="collectorMinutesHeading" hidden>
             <div class="page-heading">
               <div>
                 <p class="eyebrow">PREVIOUS MEETING RECORDS</p>
-                <h1 id="collectorMinutesHeading">Minutes of Meeting</h1>
+                <h1 id="collectorMinutesHeading" tabindex="-1">Minutes of Meeting</h1>
                 <p class="page-subtitle">Choose the meeting date first, then ask about the uploaded information.</p>
               </div>
               <button class="button button-outline" id="backToCollector" type="button">Back to Collector site</button>
@@ -799,5 +812,51 @@
       </div>
     </div>
   </main>
+
+    <div class="makkal-mitra-widget">
+      <section
+        class="makkal-mitra-panel"
+        id="makkalMitraPanel"
+        role="dialog"
+        aria-modal="false"
+        aria-labelledby="makkalMitraHeading"
+        hidden
+      >
+        <header class="makkal-mitra-header">
+          <div class="makkal-mitra-identity">
+            <span class="makkal-mitra-avatar" aria-hidden="true">MM</span>
+            <div>
+              <h2 id="makkalMitraHeading">Makkal Mitra</h2>
+              <p>Application guide and district information</p>
+            </div>
+          </div>
+          <button class="makkal-mitra-close" id="makkalMitraClose" type="button" aria-label="Close Makkal Mitra">×</button>
+        </header>
+        <div class="makkal-mitra-messages" id="makkalMitraMessages" role="log" aria-live="polite" aria-relevant="additions">
+          <p class="makkal-mitra-welcome">Vanakkam! Ask about the portal or tell me which page to open. You can type or use voice in English or Tamil. I can navigate and answer questions, but I will not submit or change records.</p>
+        </div>
+        <p class="makkal-mitra-status" id="makkalMitraStatus" role="status" aria-live="polite"></p>
+        <form class="makkal-mitra-form" id="makkalMitraForm">
+          <label class="visually-hidden" for="makkalMitraQuestion">Message Makkal Mitra</label>
+          <textarea id="makkalMitraQuestion" rows="2" maxlength="4000" placeholder="Ask or say what you need…" required></textarea>
+          <div class="makkal-mitra-controls">
+            <button class="button button-outline" id="makkalMitraVoice" type="button" aria-label="Start voice command">Speak</button>
+            <button class="button button-primary" id="makkalMitraSend" type="submit">Send</button>
+          </div>
+        </form>
+      </section>
+      <button
+        class="makkal-mitra-launcher"
+        id="makkalMitraLauncher"
+        type="button"
+        aria-controls="makkalMitraPanel"
+        aria-expanded="false"
+        aria-label="Open Makkal Mitra assistant"
+        hidden
+      >
+        <span class="makkal-mitra-launcher-icon" aria-hidden="true">✦</span>
+        <span>Makkal Mitra</span>
+      </button>
+    </div>
 </body>
 </html>

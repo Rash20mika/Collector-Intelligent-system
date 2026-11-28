@@ -3002,6 +3002,25 @@ class WebsiteChatResponseTests(unittest.TestCase):
         self.assertEqual(error.exception.status, "503 Service Unavailable")
         self.assertIn("compatible Groq SDK", error.exception.message)
 
+    def test_chat_explains_groq_rate_limit_errors(self):
+        rate_limit_error = APIError("rate limited", request=None, body=None)
+        rate_limit_error.status_code = 429
+        fake_llm = SimpleNamespace(
+            invoke=lambda _messages: (_ for _ in ()).throw(rate_limit_error)
+        )
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            web_app, "DATABASE_PATH", Path(temp_dir) / "chat.sqlite3"
+        ), patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}), patch.object(
+            web_app.district_index, "load_index", return_value=None
+        ), patch.object(
+            web_app, "_tavily_web_search", return_value=([], None)
+        ), patch("langchain_groq.ChatGroq", return_value=fake_llm):
+            with self.assertRaises(web_app.RequestError) as error:
+                web_app._chat_response({"question": "Explain the Revenue Department."})
+
+        self.assertEqual(error.exception.status, "502 Bad Gateway")
+        self.assertIn("rate limit or usage quota", error.exception.message)
+
     def test_unsupported_rainfall_chart_falls_back_to_text_with_limitation(self):
         payload = {
             "response_type": "line_chart",

@@ -6104,10 +6104,40 @@ def _chat_response(
         try:
             return llm.invoke(model_messages)
         except APIError as exc:
-            LOGGER.warning("Groq failed to generate an assistant response (%s).", type(exc).__name__)
+            status_code = getattr(exc, "status_code", None)
+            LOGGER.warning(
+                "Groq failed to generate an assistant response "
+                "(error_type=%s, status_code=%s).",
+                type(exc).__name__,
+                status_code,
+            )
+            if status_code == 401 or status_code == 403:
+                message = (
+                    "Groq rejected the configured API key or denied access. "
+                    "Verify the key and its model permissions."
+                )
+            elif status_code == 404:
+                message = (
+                    "The configured Groq model was not found or is unavailable. "
+                    "Check PRIMARY_MODEL."
+                )
+            elif status_code == 429:
+                message = (
+                    "The Groq API rate limit or usage quota was reached. "
+                    "Check the Groq account limits and try again later."
+                )
+            elif isinstance(status_code, int) and status_code >= 500:
+                message = (
+                    "Groq is temporarily unavailable. Please try again later."
+                )
+            else:
+                message = (
+                    "The assistant could not retrieve a response from its AI service. "
+                    "Please check the server log for the Groq HTTP status and try again."
+                )
             raise RequestError(
                 "502 Bad Gateway",
-                "The assistant could not retrieve a response from its AI service. Please try again.",
+                message,
             ) from exc
         except TypeError as exc:
             LOGGER.exception("The Groq adapter and SDK are incompatible.")

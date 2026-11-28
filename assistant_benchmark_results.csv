@@ -1,0 +1,26 @@
+query,status,accuracy,relevance,hallucination_rate,precision,recall,error
+What services does the Tamil Nadu Revenue and Disaster Management Department provide for land records and disaster relief?,scored,100.0,100.0,0.0,100.0,100.0,
+How can residents find official information about applying for a community certificate through Tamil Nadu e-Sevai?,scored,33.0,90.0,66.7,33.3,100.0,
+Where should residents check for official cyclone and severe-weather alerts affecting Tamil Nadu?,scored,95.0,80.0,0.0,100.0,100.0,
+What are the official ways to contact Tamil Nadu Police for an urgent safety or traffic issue?,scored,100.0,100.0,0.0,100.0,100.0,
+What responsibilities does the Tamil Nadu Police have for traffic management and public safety?,scored,100.0,90.0,0.0,100.0,100.0,
+Which local authority should residents contact about a damaged street or road in a town?,scored,100.0,90.0,0.0,100.0,100.0,
+Which Tamil Nadu department is responsible for rural roads and village infrastructure?,scored,100.0,100.0,0.0,100.0,100.0,
+Which department or agency handles drinking-water supply and sanitation in Tamil Nadu municipalities?,scored,100.0,100.0,0.0,100.0,100.0,
+What services does the Chennai Metropolitan Water Supply and Sewerage Board provide to residents?,scored,100.0,100.0,0.0,100.0,100.0,
+What primary healthcare services are provided by government Primary Health Centres in Tamil Nadu?,scored,100.0,100.0,0.0,100.0,100.0,
+How can residents locate government hospitals and Primary Health Centres in Tamil Nadu?,scored,100.0,100.0,0.0,100.0,100.0,
+Where can parents find official information about Tamil Nadu government school admissions and education programmes?,scored,33.0,90.0,66.7,33.3,100.0,
+What official agricultural advisories and crop-support information are available to farmers in Tamil Nadu?,scored,100.0,95.0,0.0,100.0,90.9,
+"Where can Tamil Nadu farmers find official information about seeds, fertilizers, and crop-related schemes?",scored,100.0,100.0,0.0,100.0,100.0,
+Which department is responsible for state highways and public works projects in Tamil Nadu?,scored,100.0,100.0,0.0,100.0,100.0,
+Where can residents find official information about Tamil Nadu welfare schemes for women and children?,scored,100.0,100.0,0.0,100.0,100.0,
+What public services are available through Tamil Nadu's Social Welfare and Women Empowerment Department?,scored,100.0,100.0,0.0,100.0,100.0,
+How can a Tamil Nadu ration-card holder check official Public Distribution System services and ration-shop information?,scored,100.0,95.0,0.0,100.0,100.0,
+Which Tamil Nadu authority handles consumer-protection complaints about essential commodities?,scored,0.0,80.0,100.0,0.0,0.0,
+Where can residents find official emergency helpline numbers for Tamil Nadu?,scored,100.0,100.0,0.0,100.0,100.0,
+How can a resident submit a grievance through the Tamil Nadu government public grievance system?,scored,100.0,100.0,0.0,100.0,100.0,
+How can a resident track the status of a grievance submitted through a Tamil Nadu government portal?,scored,100.0,100.0,0.0,100.0,100.0,
+What public services and contact information are listed by the Madurai district administration?,failed,,,,,,RequestError
+What public services and contact information are listed by the Chennai district administration?,failed,,,,,,RequestError
+What information should residents include when reporting a local civic issue to district administration?,failed,,,,,,RequestError

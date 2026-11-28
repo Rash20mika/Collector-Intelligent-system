@@ -177,6 +177,29 @@ class WebsiteAuthenticationTests(unittest.TestCase):
         self.assertEqual(pa_status, "403 Forbidden")
         self.assertIn("Collector accounts only", json.loads(pa_body)["error"])
 
+    def test_assistant_benchmark_metrics_are_collector_only(self):
+        collector_cookie = web_app._session_cookie(
+            {"wsgi.url_scheme": "http"}, "collector", 18
+        ).split(";", 1)[0]
+        pa_cookie = web_app._session_cookie(
+            {"wsgi.url_scheme": "http"}, "pa", 41
+        ).split(";", 1)[0]
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            web_app, "ASSISTANT_BENCHMARK_RESULTS_PATH", Path(temp_dir) / "missing.csv"
+        ):
+            status, _, body = self._request(
+                "/api/assistant/benchmark", cookie=collector_cookie
+            )
+            pa_status, _, pa_body = self._request(
+                "/api/assistant/benchmark", cookie=pa_cookie
+            )
+
+        self.assertEqual(status, "200 OK")
+        self.assertFalse(json.loads(body)["available"])
+        self.assertEqual(pa_status, "403 Forbidden")
+        self.assertIn("Collector accounts only", json.loads(pa_body)["error"])
+
     def test_chat_api_passes_authenticated_collector_id_to_evaluation_flow(self):
         collector_cookie = web_app._session_cookie(
             {"wsgi.url_scheme": "http"}, "collector", 18
@@ -2141,10 +2164,64 @@ class WebsiteChatResponseTests(unittest.TestCase):
         self.assertEqual(summary["hallucinationRate"], 20)
         self.assertEqual(summary["precision"], 80)
         self.assertEqual(summary["recall"], 60)
+        self.assertEqual(summary["overallAverage"], 78)
+        self.assertEqual(summary["averageMetricCount"], 5)
         self.assertEqual(summary["recallEvaluatedAnswers"], 1)
         self.assertEqual(summary["missingClaims"], 2)
         self.assertEqual(summary["factualClaims"], 10)
         self.assertEqual(summary["unsupportedClaims"], 2)
+
+    def test_assistant_evaluation_average_excludes_unavailable_metrics(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            web_app, "DATABASE_PATH", Path(temp_dir) / "evaluations.sqlite3"
+        ):
+            incident_dashboard.initialize_database(str(web_app.DATABASE_PATH))
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            with closing(incident_dashboard.connect_database(
+                str(web_app.DATABASE_PATH)
+            )) as connection, connection:
+                connection.execute(
+                    """
+                    INSERT INTO assistant_answer_evaluations
+                        (collector_id, status, accuracy_score, relevance_score,
+                         factual_claims, unsupported_claims, missing_claims,
+                         evaluator_model, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (18, "scored", 80, 90, 4, 1, None, "test-model", now),
+                )
+
+            summary = web_app._assistant_evaluation_summary(18)
+
+        self.assertIsNone(summary["recall"])
+        self.assertEqual(summary["overallAverage"], 80)
+        self.assertEqual(summary["averageMetricCount"], 4)
+
+    def test_assistant_benchmark_summary_averages_per_response_metrics(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            results_path = Path(temp_dir) / "benchmark.csv"
+            results_path.write_text(
+                "query,status,accuracy,relevance,hallucination_rate,precision,recall,error\n"
+                "Question 1,scored,80,90,25,75,60,\n"
+                "Question 2,scored,100,70,0,100,,\n"
+                "Question 3,failed,,,,,,RuntimeError\n",
+                encoding="utf-8",
+            )
+            with patch.object(
+                web_app, "ASSISTANT_BENCHMARK_RESULTS_PATH", results_path
+            ):
+                summary = web_app._assistant_benchmark_summary()
+
+        self.assertTrue(summary["available"])
+        self.assertEqual(summary["queryCount"], 3)
+        self.assertEqual(summary["scoredAnswers"], 2)
+        self.assertEqual(summary["failedAnswers"], 1)
+        self.assertEqual(summary["averages"]["accuracy"]["average"], 90)
+        self.assertEqual(summary["averages"]["accuracy"]["responseCount"], 2)
+        self.assertEqual(summary["averages"]["hallucinationRate"]["average"], 12.5)
+        self.assertEqual(summary["averages"]["precision"]["average"], 87.5)
+        self.assertEqual(summary["averages"]["recall"]["average"], 60)
+        self.assertEqual(summary["averages"]["recall"]["responseCount"], 1)
 
     def test_assistant_evaluation_database_adds_recall_column_to_existing_table(self):
         with tempfile.TemporaryDirectory() as temp_dir:

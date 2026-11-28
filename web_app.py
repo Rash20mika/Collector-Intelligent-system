@@ -1,6 +1,7 @@
 """HTTP application for the Tamil Nadu District Intelligence website."""
 
 import base64
+import csv
 import hashlib
 import hmac
 import json
@@ -57,6 +58,7 @@ TALUKS: Dict[str, List[str]] = GEOGRAPHY.get("taluks", {})
 DATABASE_PATH = Path(
     os.getenv("INCIDENT_DB_PATH", str(ROOT / "incident_dashboard.sqlite3"))
 ).expanduser()
+ASSISTANT_BENCHMARK_RESULTS_PATH = ROOT / "assistant_benchmark_results.csv"
 DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
 COOKIE_NAME = "tn_district_session"
 SESSION_TTL_SECONDS = 8 * 60 * 60
@@ -4533,6 +4535,25 @@ def _assistant_evaluation_summary(collector_id: int) -> Dict[str, Any]:
     recall_supported_claims = int(row["recall_supported_claims"] or 0)
     missing_claims = int(row["missing_claims"] or 0)
     recall_denominator = recall_supported_claims + missing_claims
+    metric_values = [
+        row["accuracy"],
+        row["relevance"],
+        (
+            100 - unsupported_claims / factual_claims * 100
+            if factual_claims else None
+        ),
+        (
+            supported_claims / factual_claims * 100
+            if factual_claims else None
+        ),
+        (
+            recall_supported_claims / recall_denominator * 100
+            if recall_denominator else None
+        ),
+    ]
+    available_metric_values = [
+        value for value in metric_values if value is not None
+    ]
     return {
         "windowDays": 30,
         "evaluatedAnswers": int(row["evaluated_answers"] or 0),
@@ -4552,11 +4573,86 @@ def _assistant_evaluation_summary(collector_id: int) -> Dict[str, Any]:
             round(recall_supported_claims / recall_denominator * 100, 1)
             if recall_denominator else None
         ),
+        "overallAverage": (
+            round(sum(available_metric_values) / len(available_metric_values), 1)
+            if available_metric_values else None
+        ),
+        "averageMetricCount": len(available_metric_values),
         "recallEvaluatedAnswers": int(row["recall_evaluated_answers"] or 0),
         "factualClaims": factual_claims,
         "unsupportedClaims": unsupported_claims,
         "missingClaims": missing_claims,
         "updatedAt": now.isoformat(timespec="seconds"),
+    }
+
+
+def _assistant_benchmark_summary() -> Dict[str, Any]:
+    metric_fields = {
+        "accuracy": "accuracy",
+        "relevance": "relevance",
+        "hallucinationRate": "hallucination_rate",
+        "precision": "precision",
+        "recall": "recall",
+    }
+    if not ASSISTANT_BENCHMARK_RESULTS_PATH.is_file():
+        return {
+            "available": False,
+            "queryCount": 0,
+            "scoredAnswers": 0,
+            "failedAnswers": 0,
+            "averages": {
+                name: {"average": None, "responseCount": 0}
+                for name in metric_fields
+            },
+        }
+
+    with ASSISTANT_BENCHMARK_RESULTS_PATH.open(
+        encoding="utf-8-sig", newline=""
+    ) as results_file:
+        reader = csv.DictReader(results_file)
+        required_fields = {
+            "query",
+            "status",
+            *metric_fields.values(),
+        }
+        if not reader.fieldnames or not required_fields.issubset(reader.fieldnames):
+            raise ValueError("Assistant benchmark results have an invalid CSV header.")
+        results = list(reader)
+
+    metric_values: Dict[str, List[float]] = {
+        name: [] for name in metric_fields
+    }
+    for row in results:
+        if row.get("status") not in {"scored", "failed"}:
+            raise ValueError("Assistant benchmark results contain an invalid status.")
+        if row["status"] != "scored":
+            continue
+        for metric, field in metric_fields.items():
+            raw_value = (row.get(field) or "").strip()
+            if not raw_value:
+                continue
+            value = float(raw_value)
+            if not math.isfinite(value) or not 0 <= value <= 100:
+                raise ValueError(
+                    f"Assistant benchmark contains an invalid {field} score."
+                )
+            metric_values[metric].append(value)
+
+    scored_answers = sum(row["status"] == "scored" for row in results)
+    return {
+        "available": bool(results),
+        "queryCount": len(results),
+        "scoredAnswers": scored_answers,
+        "failedAnswers": len(results) - scored_answers,
+        "averages": {
+            metric: {
+                "average": (
+                    round(sum(values) / len(values), 1) if values else None
+                ),
+                "responseCount": len(values),
+            }
+            for metric, values in metric_values.items()
+        },
     }
 
 
@@ -5441,6 +5537,24 @@ def application(environ, start_response):
                 start_response,
                 "200 OK",
                 _assistant_evaluation_summary(collector_id),
+                _response_headers(environ),
+            )
+
+        if path == "/api/assistant/benchmark" and method == "GET":
+            if role != "collector":
+                raise RequestError(
+                    "403 Forbidden",
+                    "Assistant benchmark metrics are available to Collector accounts only.",
+                )
+            if _session_collector_id(_cookie_token(environ)) is None:
+                raise RequestError(
+                    "401 Unauthorized",
+                    "Sign in as a Collector to view assistant benchmark metrics.",
+                )
+            return _json_response(
+                start_response,
+                "200 OK",
+                _assistant_benchmark_summary(),
                 _response_headers(environ),
             )
 

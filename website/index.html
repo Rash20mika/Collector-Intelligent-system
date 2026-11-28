@@ -516,21 +516,11 @@
           <section class="collector-assistant-page" id="collectorAssistantPage" hidden>
             <div class="page-heading">
               <div>
-                <p class="eyebrow">AI RESEARCH</p>
                 <h1 id="collectorAssistantPageHeading" tabindex="-1">Intelligent assistant</h1>
-                <p class="page-subtitle">Ask a question, explore links, and review source-grounded responses.</p>
               </div>
               <button class="button button-outline" id="backFromCollectorAssistant" type="button">Back to Collector site</button>
             </div>
-            <section class="content-section assistant-section" id="assistant" aria-labelledby="assistantHeading">
-              <div class="section-heading">
-                <div>
-                  <p class="eyebrow">ASK THE INTELLIGENCE ASSISTANT</p>
-                  <h2 id="assistantHeading">Research with source context</h2>
-                  <p>Answers include a direct response, key points, numbered citations, and source links. Unsupported details are clearly flagged.</p>
-                </div>
-                <span class="assistant-availability"><span class="status-dot status-dot-green"></span> Evidence-led responses</span>
-              </div>
+            <section class="content-section assistant-section" id="assistant" aria-labelledby="collectorAssistantPageHeading">
               <div class="assistant-layout">
                 <div class="chat-card">
                   <div class="chat-context" id="chatContext">
@@ -589,43 +579,35 @@
                 </aside>
               </div>
             </section>
-            <section class="content-section assistant-evaluation-section" id="assistantEvaluation" aria-labelledby="assistantEvaluationHeading">
-              <div class="section-heading">
-                <div>
-                  <p class="eyebrow">ASSISTANT QUALITY CHECK</p>
-                  <h2 id="assistantEvaluationHeading">AI answer evaluation</h2>
-                  <p>Automated estimates over the past 30 days, comparing Collector assistant answers with the evidence retrieved for each question.</p>
+            <section class="content-section assistant-evaluation-section" id="assistantEvaluation" aria-labelledby="evaluationBenchmarkHeading">
+              <section class="evaluation-benchmark">
+                <div class="evaluation-benchmark-heading">
+                  <h2 id="evaluationBenchmarkHeading">Standard-query benchmark averages</h2>
                 </div>
-                <span class="evaluation-count" id="evaluationCount" aria-live="polite">Loading evaluation results…</span>
-              </div>
-              <div class="evaluation-grid" aria-live="polite">
-                <article class="evaluation-metric evaluation-accuracy">
-                  <span class="evaluation-label">Answer accuracy</span>
-                  <strong class="evaluation-value" id="evaluationAccuracy">—</strong>
-                  <span class="evaluation-description">Evidence-supported factual content</span>
-                </article>
-                <article class="evaluation-metric evaluation-relevance">
-                  <span class="evaluation-label">Answer relevance</span>
-                  <strong class="evaluation-value" id="evaluationRelevance">—</strong>
-                  <span class="evaluation-description">Directness and coverage of the question</span>
-                </article>
-                <article class="evaluation-metric evaluation-hallucination">
-                  <span class="evaluation-label">Hallucination rate</span>
-                  <strong class="evaluation-value" id="evaluationHallucination">—</strong>
-                  <span class="evaluation-description">Factual claims unsupported by retrieved evidence</span>
-                </article>
-                <article class="evaluation-metric evaluation-precision">
-                  <span class="evaluation-label">Answer precision</span>
-                  <strong class="evaluation-value" id="evaluationPrecision">—</strong>
-                  <span class="evaluation-description">Supported claims ÷ all factual answer claims</span>
-                </article>
-                <article class="evaluation-metric evaluation-recall">
-                  <span class="evaluation-label">Answer recall</span>
-                  <strong class="evaluation-value" id="evaluationRecall">—</strong>
-                  <span class="evaluation-description">Supported claims ÷ supported plus omitted facts</span>
-                </article>
-              </div>
-              <p class="evaluation-note" id="evaluationNote" aria-live="polite">Scores are estimates from the configured Groq model, not human-verified ground truth. Recall is measured only for evaluations that count omitted evidence-backed facts. Questions and answers are not stored with these metrics.</p>
+                <div class="evaluation-grid" id="assistantBenchmarkGrid" aria-live="polite">
+                  <article class="evaluation-metric evaluation-accuracy">
+                    <span class="evaluation-label">Benchmark accuracy</span>
+                    <strong class="evaluation-value" id="benchmarkAccuracy">—</strong>
+                  </article>
+                  <article class="evaluation-metric evaluation-relevance">
+                    <span class="evaluation-label">Benchmark relevance</span>
+                    <strong class="evaluation-value" id="benchmarkRelevance">—</strong>
+                  </article>
+                  <article class="evaluation-metric evaluation-hallucination">
+                    <span class="evaluation-label">Benchmark hallucination rate</span>
+                    <strong class="evaluation-value" id="benchmarkHallucination">—</strong>
+                  </article>
+                  <article class="evaluation-metric evaluation-precision">
+                    <span class="evaluation-label">Benchmark precision</span>
+                    <strong class="evaluation-value" id="benchmarkPrecision">—</strong>
+                  </article>
+                  <article class="evaluation-metric evaluation-recall">
+                    <span class="evaluation-label">Benchmark recall</span>
+                    <strong class="evaluation-value" id="benchmarkRecall">—</strong>
+                  </article>
+                </div>
+                <p id="assistantBenchmarkStatus" class="evaluation-status" aria-live="polite" hidden></p>
+              </section>
             </section>
           </section>
 

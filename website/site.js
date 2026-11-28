@@ -30,7 +30,6 @@ let makkalMitraVoiceStream = null;
 let makkalMitraRecordedChunks = [];
 let makkalMitraVoiceCancelled = false;
 let paRequestRefreshTimer = null;
-let assistantEvaluationRefreshTimer = null;
 let editingTaskId = null;
 let mediaRecorder = null;
 let recordedChunks = [];
@@ -219,7 +218,7 @@ function showCollectorWorkspacePage(pageId, focusSelector) {
   }
   document.querySelector(focusSelector).focus();
   if (pageId === "collectorAssistantPage") {
-    void loadAssistantEvaluationMetrics();
+    void loadAssistantBenchmarkMetrics();
   }
 }
 
@@ -1031,68 +1030,34 @@ async function loadCollectorWorkspace() {
   ]);
 }
 
-async function loadAssistantEvaluationMetrics({ latestAnswer = false } = {}) {
-  const count = document.querySelector("#evaluationCount");
-  const grid = document.querySelector(".evaluation-grid");
-  const accuracy = document.querySelector("#evaluationAccuracy");
-  const relevance = document.querySelector("#evaluationRelevance");
-  const hallucination = document.querySelector("#evaluationHallucination");
-  const precision = document.querySelector("#evaluationPrecision");
-  const recall = document.querySelector("#evaluationRecall");
-  const note = document.querySelector("#evaluationNote");
-  if (latestAnswer) {
-    count.textContent = "Updating metrics for the latest answer…";
-    grid.setAttribute("aria-busy", "true");
-  }
+async function loadAssistantBenchmarkMetrics() {
+  const status = document.querySelector("#assistantBenchmarkStatus");
+  const metrics = {
+    accuracy: document.querySelector("#benchmarkAccuracy"),
+    relevance: document.querySelector("#benchmarkRelevance"),
+    hallucinationRate: document.querySelector("#benchmarkHallucination"),
+    precision: document.querySelector("#benchmarkPrecision"),
+    recall: document.querySelector("#benchmarkRecall"),
+  };
   try {
-    const data = await api("/api/assistant/evaluations");
-    const formatScore = (value) => (
-      Number.isFinite(Number(value)) && value !== null
-        ? `${Number(value).toFixed(1)}%`
-        : "—"
-    );
-    accuracy.textContent = formatScore(data.accuracy);
-    relevance.textContent = formatScore(data.relevance);
-    hallucination.textContent = (
-      data.hallucinationRate === null ? "N/A" : formatScore(data.hallucinationRate)
-    );
-    precision.textContent = (
-      data.precision === null ? "N/A" : formatScore(data.precision)
-    );
-    recall.textContent = data.recall === null ? "N/A" : formatScore(data.recall);
-    count.textContent =
-      `${data.evaluatedAnswers} evaluated in the past ${data.windowDays} days`;
-    const activity = [];
-    if (data.pendingAnswers) activity.push(`${data.pendingAnswers} pending`);
-    if (data.failedAnswers) activity.push(`${data.failedAnswers} not scored`);
-    if (activity.length) count.textContent += ` · ${activity.join(" · ")}`;
-    if (data.evaluatedAnswers === 0) {
-      note.textContent =
-        "No completed evaluations in this period yet. New Collector assistant answers are evaluated automatically. Scores are estimates from the configured Groq model against retrieved evidence, not human-verified ground truth; recall also counts omitted evidence-backed facts. Question and answer text are not stored with the metrics.";
-    } else {
-      note.textContent =
-        `Hallucination rate counts unsupported or contradicted factual claims (${data.unsupportedClaims} of ${data.factualClaims}). Precision uses supported claims over all factual answer claims; recall uses supported claims over supported plus omitted evidence-backed facts. Recall currently includes ${data.recallEvaluatedAnswers} evaluations with omission counts; older evaluations cannot provide recall. These are estimates from the configured Groq model, not human-verified ground truth. Question and answer text are not stored with the metrics.`;
+    const data = await api("/api/assistant/benchmark");
+    if (!data.available) {
+      for (const metric of Object.values(metrics)) metric.textContent = "N/A";
+      status.textContent = "Benchmark results have not been generated.";
+      status.hidden = false;
+      return;
     }
-    if (assistantEvaluationRefreshTimer) {
-      window.clearTimeout(assistantEvaluationRefreshTimer);
-      assistantEvaluationRefreshTimer = null;
-    }
-    if (data.pendingAnswers > 0) {
-      assistantEvaluationRefreshTimer = window.setTimeout(
-        loadAssistantEvaluationMetrics,
-        5000,
+    status.hidden = true;
+    for (const [name, element] of Object.entries(metrics)) {
+      const metric = data.averages[name];
+      element.textContent = (
+        metric.average === null ? "N/A" : `${Number(metric.average).toFixed(1)}%`
       );
     }
   } catch (error) {
-    accuracy.textContent = "—";
-    relevance.textContent = "—";
-    hallucination.textContent = "—";
-    precision.textContent = "—";
-    recall.textContent = "—";
-    count.textContent = "Evaluation metrics unavailable";
-    note.textContent = error.message;
-  } finally {
-    if (latestAnswer) grid.removeAttribute("aria-busy");
+    for (const metric of Object.values(metrics)) metric.textContent = "—";
+    status.textContent = error.message;
+    status.hidden = false;
   }
 }
 
@@ -2219,7 +2184,6 @@ async function askQuestion(question) {
     }
     chatHistory.push({ role: "assistant", content: response.answer });
     document.querySelector("#userLinks").value = "";
-    await loadAssistantEvaluationMetrics({ latestAnswer: true });
   } catch (error) {
     loading.querySelector(".chat-message-content").textContent = error.message;
     loading.classList.add("chat-message-error");

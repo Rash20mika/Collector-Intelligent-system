@@ -202,6 +202,15 @@ sources:
     enabled: true
     approved_by: "User-specified source"
 
+  imd_mausam:
+    name: India Meteorological Department (IMD) Mausam
+    type: official_page
+    url: https://mausam.imd.gov.in/
+    domains: [mausam.imd.gov.in]
+    evidence_level: official
+    enabled: true
+    approved_by: "Official India Meteorological Department portal"
+
   sachet_ndma:
     name: Sachet National Disaster Alert Portal (NDMA)
     type: official_page
@@ -250,6 +259,24 @@ sources:
     evidence_level: official
     enabled: true
     approved_by: "User-specified source"
+
+  census_tamil_nadu:
+    name: Census of India - Tamil Nadu
+    type: official_page
+    url: https://censusindia.gov.in/census.website/
+    domains: [censusindia.gov.in]
+    evidence_level: official
+    enabled: true
+    approved_by: "Official Census of India portal"
+
+  tamil_nadu_statistics:
+    name: Tamil Nadu State Statistics / Statistical Handbook
+    type: official_page
+    url: https://www.tn.gov.in/deptst/
+    domains: [www.tn.gov.in, tn.gov.in]
+    evidence_level: official
+    enabled: true
+    approved_by: "Tamil Nadu Government official statistics"
 
   google_news_rss:
     name: Google News RSS (Tamil Nadu incidents)

@@ -2600,6 +2600,41 @@ class WebsiteChatResponseTests(unittest.TestCase):
         self.assertIn("news.google.com", requested_domains)
         self.assertEqual(approved_request.call_count, 2)
 
+    def test_tavily_targets_agmarknet_for_market_price_questions(self):
+        response = SimpleNamespace(json=lambda: {"results": []})
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "test-key"}), patch.object(
+            web_app, "_approved_request", return_value=response
+        ) as approved_request:
+            excerpts, notice = web_app._tavily_web_search(
+                "What are today's tomato market prices in Chennai?"
+            )
+
+        payload = approved_request.call_args.kwargs["json_body"]
+        self.assertEqual(excerpts, [])
+        self.assertIn("Agmarknet", payload["query"])
+        self.assertIn("agmarknet.gov.in", payload["include_domains"])
+        self.assertIn("api.agmarknet.gov.in", payload["include_domains"])
+        self.assertNotIn("city.imd.gov.in", payload["include_domains"])
+
+    def test_tavily_targets_imd_and_official_weather_sources(self):
+        response = SimpleNamespace(json=lambda: {"results": []})
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "test-key"}), patch.object(
+            web_app, "_approved_request", return_value=response
+        ) as approved_request:
+            excerpts, notice = web_app._tavily_web_search(
+                "What is the weather forecast and warning for Chennai?",
+                district="Chennai",
+            )
+
+        payload = approved_request.call_args.kwargs["json_body"]
+        self.assertEqual(excerpts, [])
+        self.assertIn("official IMD weather", payload["query"])
+        self.assertIn("api.imd.gov.in", payload["include_domains"])
+        self.assertIn("mausam.imd.gov.in", payload["include_domains"])
+        self.assertIn("sachet.ndma.gov.in", payload["include_domains"])
+        self.assertNotIn("api.agmarknet.gov.in", payload["include_domains"])
+        self.assertNotIn("city.imd.gov.in", payload["include_domains"])
+
     def test_tavily_search_scopes_sources_to_selected_district(self):
         search_response = SimpleNamespace(json=lambda: {
             "results": [
@@ -3064,6 +3099,24 @@ class WebsiteChatResponseTests(unittest.TestCase):
 
 
 class AssistantRetrievalTests(unittest.TestCase):
+    def test_all_district_nic_portals_are_registered_for_index_and_tavily(self):
+        district_sources = [
+            (source_id, source)
+            for source_id, source in web_app.SOURCES.items()
+            if source_id.startswith("nic_")
+            and source.get("district") in web_app.DISTRICTS
+            and source.get("enabled")
+        ]
+
+        self.assertEqual(len(web_app.DISTRICTS), 38)
+        self.assertEqual(len(district_sources), 38)
+        self.assertIn("chennai.nic.in", web_app.SOURCES["nic_chennai"]["domains"])
+        for district in web_app.DISTRICTS:
+            source_id = f"nic_{district.lower().replace(' ', '_')}"
+            self.assertIn(source_id, web_app.SOURCES)
+            self.assertEqual(web_app.SOURCES[source_id]["district"], district)
+            self.assertEqual(web_app.SOURCES[source_id]["evidence_level"], "official")
+
     def test_retrieval_queries_add_focused_and_district_context_variants(self):
         queries = web_app._assistant_retrieval_queries(
             "Could you explain recent flood reports in Madurai district?",

@@ -2,7 +2,9 @@
 
 import base64
 import csv
+import concurrent.futures
 import hashlib
+import html
 import hmac
 import json
 import logging
@@ -29,6 +31,7 @@ from urllib.parse import urlparse
 from urllib.parse import urlsplit
 from ipaddress import ip_address
 from socketserver import ThreadingMixIn
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
@@ -38,6 +41,7 @@ import yaml
 import psycopg
 from psycopg.types.json import Jsonb
 from dotenv import load_dotenv
+from langchain.tools import tool
 
 import district_index
 import incident_dashboard
@@ -55,6 +59,74 @@ SOURCES: Dict[str, Dict[str, Any]] = CONFIG.get("sources", {})
 GEOGRAPHY = CONFIG.get("geography", {})
 DISTRICTS: Dict[str, List[str]] = GEOGRAPHY.get("districts", {})
 TALUKS: Dict[str, List[str]] = GEOGRAPHY.get("taluks", {})
+
+
+DISTRICT_NIC_PORTAL_DOMAINS: Dict[str, str] = {
+    "Ariyalur": "ariyalur",
+    "Chengalpattu": "chengalpattu",
+    "Chennai": "chennai",
+    "Coimbatore": "coimbatore",
+    "Cuddalore": "cuddalore",
+    "Dharmapuri": "dharmapuri",
+    "Dindigul": "dindigul",
+    "Erode": "erode",
+    "Kallakurichi": "kallakurichi",
+    "Kancheepuram": "kancheepuram",
+    "Kanniyakumari": "kanyakumari",
+    "Karur": "karur",
+    "Krishnagiri": "krishnagiri",
+    "Madurai": "madurai",
+    "Mayiladuthurai": "mayiladuthurai",
+    "Nagapattinam": "nagapattinam",
+    "Namakkal": "namakkal",
+    "Nilgiris": "nilgiris",
+    "Perambalur": "perambalur",
+    "Pudukkottai": "pudukkottai",
+    "Ramanathapuram": "ramanathapuram",
+    "Ranipet": "ranipet",
+    "Salem": "salem",
+    "Sivaganga": "sivaganga",
+    "Tenkasi": "tenkasi",
+    "The Nilgiris": "nilgiris",
+    "Thanjavur": "thanjavur",
+    "Theni": "theni",
+    "Thiruvallur": "tiruvallur",
+    "Thiruvarur": "tiruvarur",
+    "Thoothukudi": "thoothukudi",
+    "Tiruchirappalli": "tiruchirappalli",
+    "Tirunelveli": "tirunelveli",
+    "Tirupattur": "tirupattur",
+    "Tiruppur": "tiruppur",
+    "Tiruvannamalai": "tiruvannamalai",
+    "Vellore": "vellore",
+    "Viluppuram": "viluppuram",
+    "Virudhunagar": "virudhunagar",
+}
+
+
+def _register_district_nic_portals() -> None:
+    for district in DISTRICTS:
+        source_id = f"nic_{district.lower().replace(' ', '_')}"
+        if source_id in SOURCES:
+            continue
+        slug = DISTRICT_NIC_PORTAL_DOMAINS.get(district)
+        if not slug:
+            slug = district.lower().replace(" ", "")
+        host = f"{slug}.nic.in"
+        SOURCES[source_id] = {
+            "max_pages": 300,
+            "name": f"NIC Portal - {district} District",
+            "district": district,
+            "type": "official_page",
+            "url": f"https://{host}/",
+            "domains": [host],
+            "evidence_level": "official",
+            "enabled": True,
+            "approved_by": "Public NIC district-administration portal",
+        }
+
+
+_register_district_nic_portals()
 DATABASE_PATH = Path(
     os.getenv("INCIDENT_DB_PATH", str(ROOT / "incident_dashboard.sqlite3"))
 ).expanduser()
@@ -2717,6 +2789,7 @@ def _google_news_records_from_xml(
     )
     window_start = current_time - timedelta(days=7)
     category_exclusion = GOOGLE_NEWS_CATEGORY_EXCLUSIONS.get(category)
+    category_evidence = GOOGLE_NEWS_CATEGORY_EVIDENCE.get(category)
     records = []
     for item in root.iter():
         if item.tag.rsplit("}", 1)[-1].casefold() not in {"item", "entry"}:
@@ -2774,10 +2847,13 @@ def _google_news_records_from_xml(
                 category_exclusion is not None
                 and category_exclusion.search(title)
             )
-            or not re.search(
-                GOOGLE_NEWS_CATEGORY_EVIDENCE[category],
-                f"{title} {description}",
-                re.IGNORECASE,
+            or (
+                category_evidence is not None
+                and not re.search(
+                    category_evidence,
+                    f"{title} {description}",
+                    re.IGNORECASE,
+                )
             )
         ):
             continue
@@ -3523,10 +3599,33 @@ def _source_available_for_district(
     return not district or not source_district or source_district.casefold() == district.casefold()
 
 
+def _district_portal_aliases(district: str) -> List[str]:
+    aliases = {
+        "Tiruchirappalli": ["trichy"],
+        "Nilgiris": ["the nilgiris", "ooty"],
+        "Thoothukudi": ["thoothukudi", "thoothukottai", "tuticorin"],
+        "Tirunelveli": ["tirunelveli"],
+        "Kanchipuram": ["kanchipuram"],
+        "Chengalpattu": ["chengalpattu"],
+        "Tiruvallur": ["tiruvallur"],
+        "Coimbatore": ["coimbatore"],
+        "Kanniyakumari": ["kanyakumari"],
+        "Tirupattur": ["tirupattur", "tirupathur"],
+    }
+    result = list(aliases.get(district, []))
+    result.append(district)
+    result.extend(DISTRICTS.get(district, []))
+    return list(dict.fromkeys(
+        str(alias).strip().lower().replace(" ", "")
+        for alias in result
+        if str(alias).strip()
+    ))
+
+
 def _tavily_search_sources(
     district: Optional[str] = None,
 ) -> List[Tuple[str, Dict[str, Any]]]:
-    return [
+    sources = [
         (source_id, source)
         for source_id, source in SOURCES.items()
         if source.get("enabled")
@@ -3534,6 +3633,70 @@ def _tavily_search_sources(
         and source.get("evidence_level") in {"official", "reported_news"}
         and _source_available_for_district(source, district)
     ]
+    if not district:
+        for district_name in DISTRICTS:
+            domains = [
+                f"{alias}.nic.in"
+                for alias in _district_portal_aliases(district_name)
+            ]
+            domains.append(f"{district_name.lower().replace(' ', '')}.gov.in")
+            domains = list(dict.fromkeys(domains))
+            sources.append((
+                f"district_portal_{district_name.lower().replace(' ', '_')}",
+                {
+                    "name": f"NIC Portal - {district_name} District",
+                    "district": district_name,
+                    "type": "official_page",
+                    "url": f"https://{domains[0]}",
+                    "domains": domains,
+                    "evidence_level": "official",
+                    "enabled": True,
+                },
+            ))
+    elif district in DISTRICTS:
+        domains = [
+            f"{alias}.nic.in"
+            for alias in _district_portal_aliases(district)
+        ]
+        domains.append(f"{district.lower().replace(' ', '')}.gov.in")
+        sources.append((
+            f"district_portal_{district.lower().replace(' ', '_')}",
+            {
+                "name": f"NIC Portal - {district} District",
+                "district": district,
+                "type": "official_page",
+                "url": f"https://{domains[0]}",
+                "domains": list(dict.fromkeys(domains)),
+                "evidence_level": "official",
+                "enabled": True,
+            },
+        ))
+    return sources
+
+
+def _tavily_relevant_source_ids(query: str) -> set[str]:
+    source_ids: set[str] = set()
+    if re.search(
+        r"\b(?:weather|forecast|temperature|rain|rainfall|precipitation|"
+        r"imd|meteorolog\w*|monsoon|cyclone|weather warning)\b",
+        query,
+        re.IGNORECASE,
+    ):
+        source_ids.update({
+            "imd_madurai",
+            "imd_api_reference",
+            "imd_mausam",
+            "sachet_ndma",
+            "tamil_nadu_disaster_management",
+        })
+    if re.search(
+        r"\b(?:agmarknet|mandi|commodity|commodities|market prices?|"
+        r"crop price|arrival prices|agricultural prices?)\b",
+        query,
+        re.IGNORECASE,
+    ):
+        source_ids.add("agmarknet")
+    return source_ids
 
 
 def _source_for_tavily_url(
@@ -3573,6 +3736,13 @@ def _tavily_web_search(
     if not tool.get("enabled") or not tool.get("url"):
         return [], "Tavily search is unavailable because its source is disabled or not configured."
     searchable_sources = _tavily_search_sources(district)
+    relevant_source_ids = _tavily_relevant_source_ids(query)
+    if relevant_source_ids:
+        targeted_sources = [
+            item for item in searchable_sources if item[0] in relevant_source_ids
+        ]
+        if targeted_sources:
+            searchable_sources = targeted_sources
     domains = list(dict.fromkeys(
         domain
         for _, source in searchable_sources
@@ -3583,17 +3753,29 @@ def _tavily_web_search(
 
     candidates: List[Dict[str, Any]] = []
     seen_hosts = set()
+    scoped_query = query
+    if "agmarknet" in relevant_source_ids:
+        scoped_query = f"Agmarknet official commodity prices and arrivals {scoped_query}"
+    if relevant_source_ids.intersection({
+        "imd_madurai", "imd_api_reference", "imd_mausam",
+        "sachet_ndma", "tamil_nadu_disaster_management",
+    }):
+        scoped_query = f"official IMD weather forecast observations and warnings {scoped_query}"
+    if district and not re.search(rf"\b{re.escape(district)}\b", scoped_query, re.IGNORECASE):
+        scoped_query = f"{district} district {scoped_query}"
+    elif not district and re.search(
+        r"\b(?:all districts|district comparison|districts across|across tamil nadu)\b",
+        query,
+        re.IGNORECASE,
+    ):
+        scoped_query = f"all Tamil Nadu districts {scoped_query}"
     try:
         response = _approved_request(
             "tavily_search",
             tool["url"],
             "POST",
             json_body={
-                "query": (
-                    query if not district or re.search(
-                        rf"\b{re.escape(district)}\b", query, re.IGNORECASE
-                    ) else f"{district} district {query}"
-                )[:380],
+                "query": scoped_query[:380],
                 "search_depth": os.getenv("TAVILY_DEPTH", "advanced"),
                 "max_results": 10,
                 "include_domains": domains,
@@ -3626,7 +3808,7 @@ def _tavily_web_search(
                 "published_at": str(item.get("published_date") or ""),
                 "content": str(item.get("content") or "")[:900],
             })
-            if len(candidates) == 3:
+            if len(candidates) == (8 if not district else 5):
                 break
     except (PermissionError, requests.RequestException, RuntimeError, ValueError) as exc:
         LOGGER.warning("Tavily web search failed: %s", exc)
@@ -3644,7 +3826,7 @@ def _tavily_web_search(
                 extract_url,
                 "POST",
                 json_body={
-                    "urls": [item["url"] for item in candidates[:3]],
+                    "urls": [item["url"] for item in candidates[:8]],
                     "query": query[:1000],
                     "chunks_per_source": 4,
                     "extract_depth": os.getenv("TAVILY_DEPTH", "advanced"),
@@ -4825,6 +5007,757 @@ def _is_makkal_mitra_app_help_question(question: str) -> bool:
     return any(pattern.search(question) for pattern in MAKKAL_MITRA_APP_HELP_PATTERNS)
 
 
+ALLOWED_WORKERS = {
+    "district_profile",
+    "helplines",
+    "imd_madurai",
+    "rainfall",
+    "agmarknet",
+    "news_incidents",
+    "google_news",
+    "tavily",
+    "local_index",
+    "district_statistics",
+    "final_synthesis",
+}
+
+
+def _web_html_to_text(raw_html: str) -> str:
+    raw_html = re.sub(r"(?is)<(script|style).*?</\1>", " ", raw_html)
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"(?s)<[^>]+>", " ", raw_html))).strip()
+
+
+def _worker_json(worker: str, data: Any = None, status: str = "success",
+                  error: Optional[str] = None, sources: Optional[List[Dict[str, Any]]] = None) -> str:
+    return json.dumps({
+        "worker": worker,
+        "status": status,
+        "data": data,
+        "error": error,
+        "sources": sources or [],
+    }, ensure_ascii=False, default=str)
+
+
+def execute_web_weather(task: Optional[Dict[str, Any]] = None, deps: Optional[Dict[str, Any]] = None) -> str:
+    options = task.get("input", {}) if isinstance(task, dict) else {}
+    options = options if isinstance(options, dict) else {}
+    district = str(options.get("district") or "Madurai").strip()
+    if district.lower() != "madurai":
+        excerpts, notice = _tavily_web_search(
+            f"official IMD weather forecast warnings for {district} district Tamil Nadu",
+            district,
+        )
+        if excerpts:
+            return _worker_json("imd_madurai", {
+                "location": district,
+                "forecast_and_warnings": excerpts,
+                "scope": "District search through approved official and alert sources",
+            }, sources=[{
+                "name": excerpt["source_name"],
+                "url": excerpt["url"],
+                "evidence_level": excerpt["evidence_level"],
+            } for excerpt in excerpts])
+        return _worker_json("imd_madurai", status="error",
+                            error=notice or f"No official live weather result was found for {district}.")
+
+    source = SOURCES.get("imd_madurai")
+    if not source or not source.get("enabled"):
+        return _worker_json("imd_madurai", status="error", error="IMD Madurai source is not enabled.")
+    try:
+        response = _approved_request("imd_madurai", source["url"])
+        text = _web_html_to_text(response.text)
+        observations: Dict[str, str] = {}
+        forecast: List[Dict[str, str]] = []
+        for row in re.findall(r"(?is)<tr\b[^>]*>(.*?)</tr>", response.text):
+            cells = [
+                _web_html_to_text(cell)
+                for cell in re.findall(r"(?is)<t[dh]\b[^>]*>(.*?)</t[dh]>", row)
+            ]
+            if len(cells) == 2 and cells[0]:
+                observations[cells[0]] = cells[1]
+            elif len(cells) >= 9 and re.fullmatch(r"\d{1,2}-[A-Za-z]{3}", cells[0]):
+                forecast.append({
+                    "date": cells[0],
+                    "minimum_temperature_c": cells[1],
+                    "maximum_temperature_c": cells[2],
+                    "forecast": cells[4],
+                    "warning": cells[6] or "No warning text listed",
+                })
+        if not observations and not forecast:
+            raise RuntimeError("No weather observations or forecast rows were found.")
+        dated = re.search(r"Dated\s*:\s*([A-Za-z]+\s+\d{1,2},?\s+\d{4})", text, re.I)
+        return _worker_json("imd_madurai", {
+            "location": "Madurai",
+            "dated": dated.group(1) if dated else None,
+            "observations": observations,
+            "forecast_and_warnings": forecast,
+        }, sources=[{
+            "name": source["name"],
+            "url": source["url"],
+            "evidence_level": "official",
+        }])
+    except Exception as exc:
+        return _worker_json("imd_madurai", status="error", error=str(exc))
+
+
+def execute_web_rainfall(task: Optional[Dict[str, Any]] = None, deps: Optional[Dict[str, Any]] = None) -> str:
+    source = SOURCES.get("rainfall")
+    if not source or not source.get("enabled"):
+        return _worker_json("rainfall", status="error", error="Rainfall source is not enabled.")
+    url = str(source.get("data_url") or "").strip()
+    if not url:
+        return _worker_json("rainfall", status="error",
+                            error="No approved rainfall data_url is configured in sources.yaml.")
+    options = task.get("input", {}) if isinstance(task, dict) else {}
+    options = options if isinstance(options, dict) else {}
+    district = str(options.get("district") or "").strip()
+    try:
+        api_key = (os.getenv(source.get("api_key_env", "DATA_GOV_API_KEY") or "") or "").strip()
+        if api_key:
+            separator = "&" if "?" in url else "?"
+            url = f"{url}{separator}api-key={urlencode({'api_key': api_key}).split('=', 1)[1]}"
+        response = _approved_request("rainfall", url)
+        records = response.json().get("records", [])
+        selected_records = records
+        if district:
+            selected_records = [
+                record for record in records
+                if any(
+                    district.casefold() in str(value).strip().casefold()
+                    for value in record.values()
+                )
+            ]
+        if not selected_records:
+            scope = f"{district} rainfall records" if district else "rainfall records"
+            raise RuntimeError(f"The rainfall dataset returned no {scope}.")
+        return _worker_json("rainfall", {
+            "district": district or "Tamil Nadu statewide",
+            "records": selected_records[-14:],
+            "record_count": len(selected_records),
+        }, sources=[{"name": source["name"], "url": url, "evidence_level": "official"}])
+    except Exception as exc:
+        return _worker_json("rainfall", status="error", error=str(exc))
+
+
+def execute_web_agmarknet(task: Optional[Dict[str, Any]] = None, deps: Optional[Dict[str, Any]] = None) -> str:
+    source = SOURCES.get("agmarknet")
+    if not source or not source.get("enabled"):
+        return _worker_json("agmarknet", status="error", error="Agmarknet source is not enabled.")
+    options = task.get("input", {}) if isinstance(task, dict) else {}
+    options = options if isinstance(options, dict) else {}
+    try:
+        data_url = urljoin(source["api_base_url"], source["data_path"])
+        body: Dict[str, Any] = {
+            "dashboard": "marketwise_price_arrival",
+            "date": str(options.get("date") or datetime.now().date().isoformat()),
+            "page": 0,
+            "limit": 200,
+            "format": "json",
+        }
+        district = str(options.get("district") or "").strip()
+        state = str(options.get("state") or "").strip()
+        filters_url = urljoin(source["api_base_url"], source["filters_path"])
+        filters_payload = None
+        try:
+            filters_payload = _approved_request("agmarknet", filters_url).json()
+        except Exception:
+            filters_payload = None
+        if isinstance(filters_payload, dict):
+            filter_data = filters_payload.get("data") if isinstance(filters_payload.get("data"), dict) else filters_payload
+            district_rows = filter_data.get("district_data", []) if isinstance(filter_data, dict) else []
+            district_match = next(
+                (row for row in district_rows
+                 if str(row.get("district_name") or "").casefold() == district.casefold()),
+                None,
+            ) if district else None
+            if district_match and district_match.get("id") is not None:
+                body["district"] = [district_match["id"]]
+        commodity = str(options.get("commodity") or "").strip()
+        if commodity and isinstance(filters_payload, dict):
+            filter_data = filters_payload.get("data") if isinstance(filters_payload.get("data"), dict) else filters_payload
+            commodity_rows = filter_data.get("cmdt_data", []) if isinstance(filter_data, dict) else []
+            commodity_match = next(
+                (row for row in commodity_rows
+                 if commodity.casefold() in str(row.get("cmdt_name") or "").casefold()),
+                None,
+            )
+            if commodity_match and commodity_match.get("cmdt_id") is not None:
+                body["commodity"] = [commodity_match["cmdt_id"]]
+        response = _approved_request("agmarknet", data_url, "POST", json_body=body)
+        payload = response.json()
+        report = payload.get("data") or {}
+        records = report.get("records", []) if isinstance(report, dict) else []
+        return _worker_json("agmarknet", {
+            "filters": options,
+            "records": records,
+            "record_count": len(records),
+            "limitation": "The Agmarknet daily dashboard is not a full historical time series.",
+        }, sources=[{"name": source["name"], "url": data_url, "evidence_level": "official"}])
+    except Exception as exc:
+        return _worker_json("agmarknet", status="error", error=str(exc))
+
+
+def execute_web_google_news(task: Optional[Dict[str, Any]] = None, deps: Optional[Dict[str, Any]] = None) -> str:
+    options = task.get("input", {}) if isinstance(task, dict) else {}
+    options = options if isinstance(options, dict) else {}
+    query = str(options.get("query") or "").strip()
+    district = str(options.get("district") or options.get("location") or "").strip()
+    try:
+        records: List[Dict[str, Any]] = []
+        search_url = SOURCES["google_news_rss"]["url"]
+        direct_queries = []
+        if district:
+            direct_queries.append(f"{district} Tamil Nadu")
+        elif query:
+            direct_queries.append(query)
+        for direct_query in direct_queries[:1]:
+            response = _google_news_request(
+                f"{search_url}?{urlencode({'q': direct_query, 'hl': 'en-IN', 'gl': 'IN', 'ceid': 'IN:en'})}"
+            )
+            records.extend(
+                _google_news_records_from_xml(response.content, "google_news")
+            )
+        for category in GOOGLE_NEWS_CATEGORY_SEARCHES:
+            for language in ("en", "ta"):
+                url = _google_news_feed_url(category, language)
+                response = _google_news_request(url)
+                records.extend(
+                    _google_news_records_from_xml(response.content, category)
+                )
+        unique = _deduplicate_google_news_records(records)
+        if district:
+            unique = [record for record in unique if record.get("district") == district]
+        if query:
+            terms = {
+                term.lower()
+                for term in re.findall(r"[a-z0-9]{4,}", query.lower())
+                if term not in {"news", "incident", "incidents", "latest", "recent", "madurai", "district"}
+            }
+            if terms:
+                unique = [
+                    record for record in unique
+                    if any(term in f"{record.get('title', '')} {record.get('description', '')}".lower()
+                           for term in terms)
+                ]
+        sources = [{
+            "name": "Google News RSS",
+            "url": SOURCES["google_news_rss"]["url"],
+            "evidence_level": "reported_news",
+        }]
+        return _worker_json("google_news", {
+            "records": unique[:30],
+            "record_count": len(unique),
+            "evidence_level": "reported_news",
+        }, sources=sources)
+    except Exception as exc:
+        return _worker_json("google_news", status="error", error=str(exc))
+
+
+def execute_web_tavily(task: Optional[Dict[str, Any]] = None, deps: Optional[Dict[str, Any]] = None) -> str:
+    options = task.get("input", {}) if isinstance(task, dict) else {}
+    options = options if isinstance(options, dict) else {}
+    query = str(options.get("query") or "").strip()
+    district = str(options.get("district") or "").strip() or None
+    excerpts, notice = _tavily_web_search(query, district)
+    if not excerpts:
+        return _worker_json("tavily", status="error", error=notice or "No Tavily results.")
+    sources = [{
+        "name": excerpt["source_name"],
+        "url": excerpt["url"],
+        "evidence_level": excerpt["evidence_level"],
+    } for excerpt in excerpts]
+    return _worker_json("tavily", {"excerpts": excerpts}, sources=sources)
+
+
+def execute_web_local_index(task: Optional[Dict[str, Any]] = None, deps: Optional[Dict[str, Any]] = None) -> str:
+    options = task.get("input", {}) if isinstance(task, dict) else {}
+    options = options if isinstance(options, dict) else {}
+    query = str(options.get("query") or "").strip()
+    district = str(options.get("district") or "").strip() or None
+    index = district_index.load_index()
+    if not index:
+        return _worker_json("local_index", status="error", error="The local district index is unavailable.")
+    hits = index.search(query, k=6, aliases=TALUKS,
+                         query_variants=_assistant_retrieval_queries(query, district)[1:])
+    excerpts = []
+    sources = []
+    for hit in hits:
+        source = SOURCES.get(hit.get("source_id"))
+        if not source or not source.get("enabled"):
+            continue
+        if not _source_available_for_district(source, district):
+            continue
+        excerpts.append({
+            "title": str(hit.get("title") or source["name"]),
+            "url": str(hit.get("url") or ""),
+            "content": str(hit.get("text") or "")[:900],
+            "source_name": str(hit.get("source_name") or source["name"]),
+            "evidence_level": str(source.get("evidence_level") or "official"),
+        })
+        sources.append({
+            "name": str(hit.get("source_name") or source["name"]),
+            "url": str(hit.get("url") or ""),
+            "evidence_level": str(source.get("evidence_level") or "official"),
+        })
+    if not excerpts:
+        return _worker_json("local_index", status="error", error="No relevant local-index passages were found.")
+    return _worker_json("local_index", {"excerpts": excerpts}, sources=sources)
+
+
+def execute_web_district_statistics(
+    task: Optional[Dict[str, Any]] = None,
+    deps: Optional[Dict[str, Any]] = None,
+) -> str:
+    options = task.get("input", {}) if isinstance(task, dict) else {}
+    options = options if isinstance(options, dict) else {}
+    query = str(options.get("query") or "").strip()
+    excerpts, notice = _tavily_web_search(
+        f"{query} 38 districts Tamil Nadu Census district-wise official statistics",
+        None,
+    )
+    if not excerpts:
+        return _worker_json(
+            "district_statistics",
+            status="error",
+            error=notice or "No official district-statistics evidence was found.",
+        )
+    district_rows = []
+    for excerpt in excerpts:
+        district_rows.append({
+            "title": excerpt["title"],
+            "content": excerpt["content"],
+            "url": excerpt["url"],
+            "source_name": excerpt["source_name"],
+        })
+    return _worker_json(
+        "district_statistics",
+        {
+            "scope": "Tamil Nadu statewide",
+            "rows": district_rows,
+            "limitation":
+                "A statewide result is valid only if the retrieved evidence contains "
+                "comparable values for every requested district.",
+        },
+        sources=[{
+            "name": row["source_name"],
+            "url": row["url"],
+            "evidence_level": "official",
+        } for row in district_rows],
+    )
+
+
+WORKERS = {
+    "district_profile": execute_web_local_index,
+    "helplines": execute_web_local_index,
+    "imd_madurai": execute_web_weather,
+    "rainfall": execute_web_rainfall,
+    "agmarknet": execute_web_agmarknet,
+    "news_incidents": execute_web_google_news,
+    "google_news": execute_web_google_news,
+    "tavily": execute_web_tavily,
+    "local_index": execute_web_local_index,
+    "district_statistics": execute_web_district_statistics,
+}
+
+
+@tool
+def get_tavily_information(query: str, district: str = "") -> str:
+    """Search approved official and news websites with Tavily and extract relevant page content."""
+    return execute_web_tavily({"input": {"query": query, "district": district}})
+
+
+@tool
+def get_google_news_incidents(query: str = "Tamil Nadu incidents", district: str = "") -> str:
+    """Retrieve recent incident reports from configured Google News RSS feeds."""
+    return execute_web_google_news({"input": {"query": query, "district": district}})
+
+
+@tool
+def get_weather_warnings(district: str = "Madurai") -> str:
+    """Retrieve official IMD weather, forecast, and warning information for a Tamil Nadu district."""
+    return execute_web_weather({"input": {"district": district}})
+
+
+@tool
+def get_local_index_information(query: str, district: str = "") -> str:
+    """Search the approved district source local index."""
+    return execute_web_local_index({"input": {"query": query, "district": district}})
+
+
+@tool
+def get_agmarknet_information(query: str = "", district: str = "", commodity: str = "",
+                              date: str = "") -> str:
+    """Retrieve official Agmarknet market prices or arrivals for a Tamil Nadu district or statewide."""
+    return execute_web_agmarknet({"input": {
+        "query": query,
+        "district": district,
+        "commodity": commodity,
+        "date": date,
+    }})
+
+
+@tool
+def get_rainfall_information(district: str = "") -> str:
+    """Retrieve the configured official rainfall dataset, when available."""
+    return execute_web_rainfall({"input": {"district": district}})
+
+
+@tool
+def get_district_statistics(query: str) -> str:
+    """Retrieve official district-wise Census or Tamil Nadu statistical evidence statewide."""
+    return execute_web_district_statistics({"input": {"query": query}})
+
+
+TOOLS = [
+    get_tavily_information,
+    get_google_news_incidents,
+    get_weather_warnings,
+    get_local_index_information,
+    get_agmarknet_information,
+    get_rainfall_information,
+    get_district_statistics,
+]
+
+primary_agent = None
+fallback_agent = None
+planner_llm = None
+final_llm = None
+
+
+def _initialize_langchain_agents(api_key: str) -> None:
+    global primary_agent, fallback_agent, planner_llm, final_llm
+    if primary_agent is not None:
+        return
+    try:
+        from langchain_groq import ChatGroq
+        from langchain.agents import create_agent
+
+        primary_model = os.getenv("PRIMARY_MODEL", "openai/gpt-oss-120b")
+        fallback_model = os.getenv("FALLBACK_MODEL", "openai/gpt-oss-20b")
+        system_prompt = (
+            "You are the Tamil Nadu District Intelligence Assistant. Use only the provided tools "
+            "and approved sources. Never invent facts or citations."
+        )
+        primary_llm = ChatGroq(model=primary_model, temperature=0.1, api_key=api_key)
+        fallback_llm = ChatGroq(model=fallback_model, temperature=0.1, api_key=api_key)
+        primary_agent = create_agent(model=primary_llm, tools=TOOLS, system_prompt=system_prompt)
+        fallback_agent = create_agent(model=fallback_llm, tools=TOOLS, system_prompt=system_prompt)
+        planner_llm = primary_llm
+        final_llm = primary_llm
+    except Exception as exc:
+        LOGGER.warning("Could not initialize LangChain agents: %s", exc)
+
+
+def _extract_json_object(text: str) -> Optional[Dict[str, Any]]:
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if not match:
+        return None
+    try:
+        parsed = json.loads(match.group(0))
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+COMPLEXITY_PROMPT = (
+    "Classify the request as SIMPLE or COMPLEX. COMPLEX needs several sources, comparison, "
+    "trends, or multi-step analysis. SIMPLE needs one direct lookup. Return only SIMPLE or COMPLEX."
+)
+
+
+def classify_complexity(query: str) -> str:
+    if planner_llm is None:
+        return "COMPLEX" if _is_complex_request(query) else "SIMPLE"
+    try:
+        response = planner_llm.invoke([
+            {"role": "system", "content": COMPLEXITY_PROMPT},
+            {"role": "user", "content": query},
+        ])
+        content = getattr(response, "content", "")
+        return "COMPLEX" if "COMPLEX" in str(content).upper() else "SIMPLE"
+    except Exception as exc:
+        LOGGER.warning("Complexity classification failed: %s", exc)
+        return "COMPLEX" if _is_complex_request(query) else "SIMPLE"
+
+
+def _is_complex_request(query: str) -> bool:
+    normalized = query.lower()
+    intents = sum(bool(re.search(pattern, normalized)) for pattern in (
+        r"\b(?:imd|weather|forecast|warning)\w*\b",
+        r"\b(?:news|incident|headline|google news)\w*\b",
+        r"\b(?:rainfall|precipitation)\b",
+        r"\b(?:agmarknet|commodity|market price|arrival)\b",
+        r"\b(?:helpline|emergency contact)\b",
+        r"\btavily\b",
+        r"\b(?:all districts|districts across tamil nadu|district comparison|across tamil nadu)\b",
+        r"\b(?:literacy|population|census|district-wise|districtwise|statistic)\w*\b",
+    ))
+    analytical = bool(re.search(
+        r"\b(?:compare|trend|weekly|monthly|last\s+\d+\s+days|department[- ]wise|briefing)\b",
+        normalized,
+    ))
+    return intents > 1 or (intents > 0 and analytical)
+
+
+PLANNER_PROMPT = (
+    "Create a dependency-aware task plan using only these workers: "
+    "imd_madurai, rainfall, agmarknet, google_news, news_incidents, tavily, local_index, "
+    "district_profile, helplines. Return exactly JSON: "
+    '{"tasks":[{"id":"T1","objective":"...","worker":"google_news",'
+    '"input":{"query":"...","district":"Madurai"},"depends_on":[],"dependency_policy":"all"}]}'
+)
+
+
+def create_execution_plan(query: str, district: Optional[str] = None) -> Dict[str, Any]:
+    tasks: List[Dict[str, Any]] = []
+    normalized = query.lower()
+    if re.search(
+        r"\b(?:literacy|population|census|district-wise|districtwise|statistic)\w*\b",
+        normalized,
+    ) and not district:
+        tasks.append({
+            "id": "T_DISTRICT_STATISTICS",
+            "objective": "Retrieve comparable official district-wise Tamil Nadu statistics",
+            "worker": "district_statistics",
+            "input": {"query": query, "district": ""},
+            "depends_on": [],
+            "dependency_policy": "all",
+        })
+    if re.search(r"\b(?:imd|weather|forecast|warning)\w*\b", normalized):
+        weather_district = district or ""
+        tasks.append({"id": "T_WEATHER", "objective": "Retrieve official district weather information",
+                      "worker": "imd_madurai", "input": {"district": weather_district},
+                      "depends_on": [], "dependency_policy": "all"})
+    if re.search(r"\b(?:rainfall|precipitation)\b", normalized):
+        tasks.append({"id": "T_RAINFALL", "objective": "Retrieve configured rainfall data",
+                      "worker": "rainfall", "input": {"district": district or ""},
+                      "depends_on": [], "dependency_policy": "all"})
+    if re.search(r"\b(?:agmarknet|commodity|market price|arrival)\b", normalized):
+        tasks.append({"id": "T_AGMARKNET", "objective": "Retrieve official market data",
+                      "worker": "agmarknet", "input": {"query": query, "district": district or ""},
+                      "depends_on": [], "dependency_policy": "all"})
+    if re.search(r"\b(?:news|incident|headline|google news)\w*\b", normalized):
+        tasks.append({"id": "T_NEWS", "objective": "Retrieve Google News RSS reports",
+                      "worker": "google_news", "input": {"query": query, "district": district or ""},
+                      "depends_on": [], "dependency_policy": "all"})
+    tasks.append({"id": "T_TAVILY", "objective": "Retrieve approved website evidence with Tavily",
+                 "worker": "tavily", "input": {"query": query, "district": district or ""},
+                 "depends_on": [], "dependency_policy": "all"})
+    tasks.append({"id": "T_INDEX", "objective": "Search the local approved-source index",
+                 "worker": "local_index", "input": {"query": query, "district": district or ""},
+                 "depends_on": [], "dependency_policy": "all"})
+    if len(tasks) == 2 and not re.search(r"\b(?:weather|rainfall|agmarknet|news|incident)\b", normalized):
+        tasks = tasks[:2]
+
+    if planner_llm is not None:
+        try:
+            response = planner_llm.invoke([
+                {"role": "system", "content": PLANNER_PROMPT},
+                {"role": "user", "content": f"District: {district or 'statewide'}\nQuestion: {query}"},
+            ])
+            planned = _extract_json_object(str(getattr(response, "content", "")))
+            if planned and isinstance(planned.get("tasks"), list):
+                validated = []
+                ids = set()
+                for task in planned["tasks"]:
+                    worker = task.get("worker")
+                    task_id = str(task.get("id") or "")
+                    if worker in ALLOWED_WORKERS and worker != "final_synthesis" and task_id and task_id not in ids:
+                        task["depends_on"] = task.get("depends_on") or []
+                        task["dependency_policy"] = task.get("dependency_policy") or "all"
+                        task["input"] = task.get("input") if isinstance(task.get("input"), dict) else {
+                            "query": query, "district": district or ""
+                        }
+                        validated.append(task)
+                        ids.add(task_id)
+                if validated:
+                    tasks = validated
+        except Exception as exc:
+            LOGGER.warning("LLM planning failed; using deterministic plan: %s", exc)
+    validate_execution_plan({"tasks": tasks})
+    return {"tasks": tasks}
+
+
+def validate_execution_plan(plan: Dict[str, Any]) -> None:
+    tasks = plan.get("tasks") if isinstance(plan, dict) else None
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError("Planner returned no tasks.")
+    ids = set()
+    dependencies: Dict[str, List[str]] = {}
+    for task in tasks:
+        task_id = task.get("id")
+        worker = task.get("worker")
+        if not task_id or task_id in ids:
+            raise ValueError("Missing or duplicate task ID.")
+        if worker not in ALLOWED_WORKERS or worker == "final_synthesis":
+            raise ValueError(f"Unknown worker: {worker}")
+        dependencies[task_id] = list(task.get("depends_on") or [])
+        ids.add(task_id)
+    for task_id, dep_ids in dependencies.items():
+        if any(dep_id not in ids for dep_id in dep_ids):
+            raise ValueError(f"{task_id} depends on an unknown task.")
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def visit(task_id: str) -> None:
+        if task_id in visiting:
+            raise ValueError("Circular dependency detected.")
+        if task_id in visited:
+            return
+        visiting.add(task_id)
+        for dep_id in dependencies[task_id]:
+            visit(dep_id)
+        visiting.remove(task_id)
+        visited.add(task_id)
+
+    for task_id in dependencies:
+        visit(task_id)
+
+
+class DAGOrchestrator:
+    def __init__(self, plan: Dict[str, Any]):
+        self.tasks = {task["id"]: task for task in plan["tasks"]}
+        self.completed: Dict[str, Dict[str, Any]] = {}
+        self.failed: Dict[str, Dict[str, Any]] = {}
+
+    def _state(self, task: Dict[str, Any]) -> str:
+        deps = task.get("depends_on") or []
+        if not deps:
+            return "ready"
+        completed = sum(dep in self.completed for dep in deps)
+        failed = sum(dep in self.failed for dep in deps)
+        policy = task.get("dependency_policy", "all")
+        if policy == "any":
+            return "ready" if completed else ("blocked" if failed == len(deps) else "wait")
+        return "ready" if completed == len(deps) else ("blocked" if failed else "wait")
+
+    def run(self) -> Dict[str, Any]:
+        while len(self.completed) + len(self.failed) < len(self.tasks):
+            ready = []
+            progressed = False
+            for task_id, task in self.tasks.items():
+                if task_id in self.completed or task_id in self.failed:
+                    continue
+                state = self._state(task)
+                if state == "ready":
+                    ready.append(task)
+                elif state == "blocked":
+                    self.failed[task_id] = {
+                        "task_id": task_id,
+                        "worker": task["worker"],
+                        "status": "failed",
+                        "error": "Dependency worker failed.",
+                        "result": {},
+                    }
+                    progressed = True
+            if ready:
+                progressed = True
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(ready))) as pool:
+                    futures = {
+                        pool.submit(WORKERS[task["worker"]], task, {
+                            dep: self.completed.get(dep, {}).get("result")
+                            for dep in task.get("depends_on", [])
+                        }): task
+                        for task in ready
+                    }
+                    for future in concurrent.futures.as_completed(futures):
+                        task = futures[future]
+                        try:
+                            raw = future.result()
+                            parsed = json.loads(raw) if isinstance(raw, str) else raw
+                        except Exception as exc:
+                            parsed = json.loads(_worker_json(
+                                task["worker"], status="error", error=str(exc)
+                            ))
+                        result = {
+                            "task_id": task["id"],
+                            "worker": task["worker"],
+                            "status": parsed.get("status", "success"),
+                            "error": parsed.get("error"),
+                            "result": parsed,
+                        }
+                        if result["status"] == "success":
+                            self.completed[task["id"]] = result
+                        else:
+                            self.failed[task["id"]] = result
+            if not progressed:
+                break
+        return {"completed": self.completed, "failed": self.failed}
+
+
+def _run_architected_workers(query: str, district: Optional[str] = None) -> Dict[str, Any]:
+    plan = create_execution_plan(query, district)
+    return DAGOrchestrator(plan).run()
+
+
+def run_worker(task: Dict[str, Any], deps: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    worker = task.get("worker")
+    if worker not in WORKERS:
+        return {
+            "task_id": task.get("id"),
+            "worker": worker,
+            "status": "failed",
+            "error": f"Unknown worker: {worker}",
+            "result": {},
+        }
+    try:
+        raw = WORKERS[worker](task, deps or {})
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception as exc:
+        parsed = json.loads(_worker_json(worker, status="error", error=str(exc)))
+    return {
+        "task_id": task.get("id"),
+        "worker": worker,
+        "status": parsed.get("status", "success"),
+        "error": parsed.get("error"),
+        "result": parsed,
+    }
+
+
+def run_complex_agent(query: str, district: Optional[str] = None) -> Dict[str, Any]:
+    return DAGOrchestrator(create_execution_plan(query, district)).run()
+
+
+def _run_langchain_agent(api_key: str, messages: List[Dict[str, str]], prefix: str = "") -> str:
+    _initialize_langchain_agents(api_key)
+    agent = primary_agent
+    if not agent:
+        from langchain_groq import ChatGroq
+        llm = ChatGroq(model=os.getenv("PRIMARY_MODEL", "openai/gpt-oss-120b"),
+                       temperature=0.1, api_key=api_key)
+        response = llm.invoke(messages)
+        content = getattr(response, "content", "")
+        return str(content or "").strip()
+    try:
+        final_messages = []
+        for event in agent.stream({"messages": messages}, stream_mode="updates"):
+            if "model" in event:
+                final_messages.extend(event["model"].get("messages", []))
+        for message in reversed(final_messages):
+            content = getattr(message, "content", "")
+            if content:
+                return str(content).strip()
+    except Exception as exc:
+        LOGGER.warning("%sPrimary LangChain agent failed: %s", prefix, exc)
+        if fallback_agent:
+            try:
+                final_messages = []
+                for event in fallback_agent.stream({"messages": messages}, stream_mode="updates"):
+                    if "model" in event:
+                        final_messages.extend(event["model"].get("messages", []))
+                for message in reversed(final_messages):
+                    content = getattr(message, "content", "")
+                    if content:
+                        return str(content).strip()
+            except Exception as fallback_exc:
+                LOGGER.warning("Fallback LangChain agent failed: %s", fallback_exc)
+    from langchain_groq import ChatGroq
+    llm = ChatGroq(model=os.getenv("PRIMARY_MODEL", "openai/gpt-oss-120b"),
+                   temperature=0.1, api_key=api_key)
+    response = llm.invoke(messages)
+    return str(getattr(response, "content", "") or "").strip()
+
+
 def _chat_response(
     body: Dict[str, Any],
     collector_id: Optional[int] = None,
@@ -4862,6 +5795,14 @@ def _chat_response(
     api_key = (os.getenv("GROQ_API_KEY") or "").strip()
     if not api_key or api_key.startswith("PASTE_YOUR"):
         raise RequestError("503 Service Unavailable", "GROQ_API_KEY is not configured.")
+    _initialize_langchain_agents(api_key)
+    architected_execution = None
+    if retrieve_sources and not urls and _is_complex_request(query):
+        try:
+            architected_execution = _run_architected_workers(query, district)
+        except Exception as exc:
+            LOGGER.warning("Agent DAG execution failed: %s", exc)
+            architected_execution = {"completed": {}, "failed": {}}
 
     excerpts: List[Dict[str, str]] = []
     sources: List[Dict[str, str]] = []
@@ -4961,6 +5902,43 @@ def _chat_response(
                         ),
                     })
 
+    if architected_execution:
+        for worker_result in architected_execution["completed"].values():
+            worker_payload = worker_result.get("result") or {}
+            worker_name = worker_result.get("worker", "worker")
+            worker_data = worker_payload.get("data")
+            has_worker_evidence = (
+                isinstance(worker_data, dict)
+                and bool(
+                    worker_data.get("excerpts")
+                    or worker_data.get("records")
+                    or worker_data.get("observations")
+                    or worker_data.get("forecast_and_warnings")
+                    or worker_data.get("helplines")
+                )
+            )
+            if has_worker_evidence:
+                for source in worker_payload.get("sources", []):
+                    if (
+                        worker_name == "google_news"
+                        and source.get("url") == SOURCES.get("google_news_rss", {}).get("url")
+                    ):
+                        continue
+                    if source.get("url") and all(item["url"] != source["url"] for item in sources):
+                        sources.append({
+                            "name": str(source.get("name") or worker_name),
+                            "url": str(source["url"]),
+                            "evidence_level": str(source.get("evidence_level") or "official"),
+                        })
+                excerpts.append({
+                    "title": f"{worker_name.replace('_', ' ').title()} worker result",
+                    "url": "; ".join(
+                        str(source["url"]) for source in worker_payload.get("sources", [])
+                        if source.get("url")
+                    ),
+                    "content": json.dumps(worker_data, ensure_ascii=False, default=str)[:5000],
+                })
+
     excerpts = _deduplicate_chat_excerpts(excerpts)
     selected_sources = _select_chat_sources(sources, limit=5 if urls else 3)
     for citation_number, source in enumerate(selected_sources, start=1):
@@ -5032,6 +6010,20 @@ def _chat_response(
     else:
         evaluation_evidence = evidence[:16000]
     district_text = f"{district}, Tamil Nadu" if district else "Tamil Nadu statewide"
+    statewide_literacy_request = (
+        district is None
+        and bool(re.search(
+            r"\b(?:literacy|census|district-wise|districtwise)\b",
+            query,
+            re.IGNORECASE,
+        ))
+    )
+    statewide_literacy_instruction = (
+        " This is a statewide district-statistics request. Do not use Madurai-only evidence to "
+        "identify the lowest or highest district. Return an evidence limitation unless the retrieved "
+        "evidence explicitly provides comparable figures for all or a complete set of Tamil Nadu districts."
+        if statewide_literacy_request else ""
+    )
     application_guide_instruction = (
         " A trusted internal application guide is included in the evidence; use it only to explain "
         "how this portal works, and do not cite it as an external source."
@@ -5049,8 +6041,12 @@ def _chat_response(
         "actions, live conditions, numbers, dates, or citations. Clearly distinguish official sources from "
         "unverified news reports. If evidence is missing or stale, say so; absence of a report "
         "does not mean an incident did not occur. Use only retrieved sources that directly support "
-        "the answer. Retrieved evidence includes numbered source references such as [1]; cite every "
-        "external factual statement in summary, answer, and key_observations with matching references, "
+        "the answer. Retrieved evidence includes numbered source references such as [1]. "
+        "For statewide or all-district questions, cover every district in the evidence scope and "
+        "explicitly label districts or metrics that have no retrieved evidence. Do not limit a "
+        "Tamil Nadu comparison to Madurai or infer missing district data. "
+        f"{statewide_literacy_instruction}"
+        "cite every external factual statement in summary, answer, and key_observations with matching references, "
         "and "
         "never invent or cite an ID that is not present in the evidence. If no source directly supports "
         "a claim, state that it could not be verified and do not guess. Use a consistent structure: "
@@ -5129,7 +6125,11 @@ def _chat_response(
             )
         return str(content or "").strip()
 
-    generated = invoke_model(messages)
+    if _is_complex_request(query):
+        agent_content = _run_langchain_agent(api_key, messages)
+        generated = SimpleNamespace(content=agent_content)
+    else:
+        generated = invoke_model(messages)
     content = message_content(generated)
     if not content:
         raise RuntimeError("The assistant returned an empty answer.")
